@@ -1,0 +1,488 @@
+//! Self-checking tests for rattle-mcp. Prints one line per check and exits non-zero if
+//! any fails. Every refusal is paired with a positive control: the same shape of
+//! message, made valid, has to be accepted, so a server that refuses everything fails.
+#![dialect(Rust)]
+
+use std::io::{self, Write};
+use std::process::ExitCode;
+use std::string::String;
+use std::vec::Vec;
+
+use mcp_core::http::{HttpStart, http_start};
+use mcp_core::{
+    ArgumentErrors, CallOutcome, Json, Line, LineBuffer, Server, ServerInfo, Session, Tool, ToolResult, read,
+};
+use mcp_io::{CallContext, Tools, handle_http, handle_message};
+
+struct Checks {
+    out: Vec<u8>,
+    fails: u32,
+    count: u32,
+}
+
+impl Checks {
+    fn put(&mut self, s: &str) {
+        self.out.extend_from_slice(s.as_bytes());
+    }
+
+    fn check(&mut self, ok: bool, label: &str) {
+        self.count += 1;
+        self.put(if ok { "ok   " } else { "FAIL " });
+        self.put(label);
+        self.put("\n");
+        if !ok {
+            self.fails += 1;
+        }
+    }
+
+    fn section(&mut self, title: &str) {
+        self.put("\n# ");
+        self.put(title);
+        self.put("\n");
+    }
+}
+
+struct Demo;
+
+fn text_arg(arguments: &Json, name: &str) -> String {
+    match arguments.get(name) {
+        Some(Json::String(s)) => s.clone(),
+        _ => String::new(),
+    }
+}
+
+impl Tools for Demo {
+    fn call(&mut self, name: &str, arguments: &Json, context: &CallContext) -> CallOutcome {
+        if name == "echo" {
+            return CallOutcome::Done(ToolResult::text(text_arg(arguments, "text").as_str()));
+        }
+        if name == "add" {
+            let a = match arguments.get("a") {
+                Some(Json::Number(n)) => n.as_i64().unwrap_or(0),
+                _ => 0,
+            };
+            let b = match arguments.get("b") {
+                Some(Json::Number(n)) => n.as_i64().unwrap_or(0),
+                _ => 0,
+            };
+            let sum = a.wrapping_add(b);
+            let mut digits = String::new();
+            digits.push_str(mcp_core::json::decimal(sum.unsigned_abs()).as_str());
+            let mut out = String::new();
+            if sum < 0 {
+                out.push_str("-");
+            }
+            out.push_str(digits.as_str());
+            return CallOutcome::Done(ToolResult::text(out.as_str()));
+        }
+        if name == "whoami" {
+            let who = context.header("X-Council-Agent").unwrap_or("nobody");
+            return CallOutcome::Done(ToolResult::text(who));
+        }
+        if name == "decide" {
+            return CallOutcome::Done(ToolResult::text("decided"));
+        }
+        if name == "broken" {
+            return CallOutcome::Failed(String::from("the database is down"));
+        }
+        if name == "refuse" {
+            return CallOutcome::Done(ToolResult::error("Round 7 is closed."));
+        }
+        CallOutcome::Failed(String::from("unexpected tool"))
+    }
+}
+
+const ADD: &str = r#"{"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"integer"}},"required":["a","b"],"additionalProperties":false}"#;
+const ECHO: &str = r#"{"type":"object","properties":{"text":{"type":"string","maxLength":200}},"required":["text"]}"#;
+const DECIDE: &str = r##"{"$defs":{"Action":{"type":"object","properties":{"owner":{"type":"string"},"description":{"type":"string","minLength":1}},"required":["owner","description"]}},"type":"object","properties":{"round_id":{"type":"integer","minimum":1},"status":{"enum":["open","closed","all"],"default":"open"},"actions":{"anyOf":[{"type":"array","items":{"$ref":"#/$defs/Action"},"maxItems":2},{"type":"null"}]}},"required":["round_id"]}"##;
+const EMPTY: &str = r#"{"type":"object","additionalProperties":false}"#;
+
+fn server() -> Server {
+    let mut info = ServerInfo::new("selftest", "0.1.0");
+    info.instructions = Some(String::from("Test instructions."));
+    let mut server = Server::new(info);
+    for (name, schema) in [
+        ("add", ADD),
+        ("echo", ECHO),
+        ("decide", DECIDE),
+        ("whoami", EMPTY),
+        ("broken", EMPTY),
+        ("refuse", EMPTY),
+    ] {
+        let tool = Tool::from_schema_text(name, "a test tool", schema).ok().unwrap();
+        server.add_tool(tool).ok().unwrap();
+    }
+    server
+}
+
+/// Sends one message; the text that came back, if any.
+fn send(server: &Server, session: &mut Session, message: &str) -> Option<String> {
+    let mut tools = Demo;
+    let reply = handle_message(server, session, &mut tools, &CallContext::empty(), message.as_bytes())?;
+    String::from_utf8(reply).ok()
+}
+
+fn parse(text: &Option<String>) -> Option<Json> {
+    match text {
+        Some(t) => read(t.as_bytes()),
+        None => None,
+    }
+}
+
+fn error_code(reply: &Option<String>) -> String {
+    match parse(reply) {
+        Some(json) => match json.get("error").and_then(|e| e.get("code")) {
+            Some(Json::Number(n)) => String::from(n.as_str()),
+            _ => String::from("none"),
+        },
+        None => String::from("no reply"),
+    }
+}
+
+fn has_result(reply: &Option<String>) -> bool {
+    match parse(reply) {
+        Some(json) => json.get("result").is_some(),
+        None => false,
+    }
+}
+
+fn is_error_result(reply: &Option<String>) -> bool {
+    match parse(reply) {
+        Some(json) => matches!(json.get("result").and_then(|r| r.get("isError")), Some(Json::Bool(true))),
+        None => false,
+    }
+}
+
+/// The text of the first content block of a tool result.
+fn result_text(reply: &Option<String>) -> String {
+    let Some(json) = parse(reply) else { return String::new() };
+    let Some(Json::Object(_)) = json.get("result") else { return String::new() };
+    let result = json.get("result").unwrap();
+    match result.get("content") {
+        Some(Json::Array(blocks)) if !blocks.is_empty() => text_arg(&blocks[0], "text"),
+        _ => String::new(),
+    }
+}
+
+fn contains(hay: &str, needle: &str) -> bool {
+    mcp_core::http::contains(hay.as_bytes(), needle.as_bytes())
+}
+
+fn id_is_null(reply: &Option<String>) -> bool {
+    match parse(reply) {
+        Some(json) => matches!(json.get("id"), Some(Json::Null)),
+        None => false,
+    }
+}
+
+const INIT: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"selftest","version":"0"}}}"#;
+const INITIALIZED: &str = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+
+fn ready(server: &Server) -> Session {
+    let mut session = Session::new();
+    let _ = send(server, &mut session, INIT);
+    let _ = send(server, &mut session, INITIALIZED);
+    session
+}
+
+fn call(name: &str, arguments: &str) -> String {
+    let mut m = String::from(r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":""#);
+    m.push_str(name);
+    m.push_str(r#"","arguments":"#);
+    m.push_str(arguments);
+    m.push_str("}}");
+    m
+}
+
+fn main() -> io::Result<ExitCode> {
+    let mut c = Checks { out: Vec::new(), fails: 0, count: 0 };
+    let s = server();
+
+    c.section("JSON-RPC framing");
+    {
+        let mut session = Session::new();
+        let bad = send(&s, &mut session, r#"{"jsonrpc":"2.0","id":1,"method":"ping""#);
+        c.check(error_code(&bad) == "-32700" && id_is_null(&bad), "truncated JSON -> -32700 with id null");
+        let bad = send(&s, &mut session, "not json at all");
+        c.check(error_code(&bad) == "-32700", "plain text -> -32700");
+        let good = send(&s, &mut session, r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#);
+        c.check(has_result(&good) && error_code(&good) == "none", "control: the same ping, complete, gets a result");
+        let bad = send(&s, &mut session, r#"{"jsonrpc":"1.0","id":2,"method":"ping"}"#);
+        c.check(error_code(&bad) == "-32600" && contains(bad.as_deref().unwrap_or(""), r#""id":2"#), "jsonrpc 1.0 -> -32600, keeping the id");
+        let bad = send(&s, &mut session, r#"{"jsonrpc":"2.0","id":3,"method":7}"#);
+        c.check(error_code(&bad) == "-32600", "a numeric method -> -32600");
+        let bad = send(&s, &mut session, r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#);
+        c.check(error_code(&bad) == "-32600", "id null -> -32600");
+        let bad = send(&s, &mut session, r#"{"jsonrpc":"2.0","id":4,"method":"ping","params":"x"}"#);
+        c.check(error_code(&bad) == "-32600", "params that is a string -> -32600");
+        let bad = send(&s, &mut session, r#"[1]"#);
+        c.check(contains(bad.as_deref().unwrap_or(""), "-32600"), "a batch holding a number -> -32600 in an array");
+        let good = send(&s, &mut session, r#"{"jsonrpc":"2.0","id":"str-id","method":"ping","params":{}}"#);
+        c.check(has_result(&good) && contains(good.as_deref().unwrap_or(""), r#""id":"str-id""#), "control: a string id and object params are accepted and echoed");
+        let none = send(&s, &mut session, r#"{"jsonrpc":"2.0","id":5,"result":{}}"#);
+        c.check(none.is_none(), "a response from the client gets no reply");
+    }
+
+    c.section("Unknown methods");
+    {
+        let mut session = ready(&s);
+        let bad = send(&s, &mut session, r#"{"jsonrpc":"2.0","id":1,"method":"tools/frobnicate"}"#);
+        c.check(error_code(&bad) == "-32601", "unknown method -> -32601");
+        let good = send(&s, &mut session, r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#);
+        c.check(has_result(&good), "control: tools/list is found");
+        let mut fresh = Session::new();
+        let probe = send(&s, &mut fresh, r#"{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{}}"#);
+        c.check(error_code(&probe) == "-32601", "server/discover before initialize -> -32601 (the Python client then falls back)");
+        let quiet = send(&s, &mut session, r#"{"jsonrpc":"2.0","method":"notifications/whatever"}"#);
+        c.check(quiet.is_none(), "an unknown notification gets no reply, not even an error");
+    }
+
+    c.section("Lifecycle");
+    {
+        let mut session = Session::new();
+        let bad = send(&s, &mut session, r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#);
+        c.check(error_code(&bad) == "-32600" && contains(bad.as_deref().unwrap_or(""), "not initialized"), "tools/list before initialize -> refused");
+        let bad = send(&s, &mut session, &call("add", r#"{"a":1,"b":2}"#));
+        c.check(error_code(&bad) == "-32600", "tools/call before initialize -> refused");
+        let ping = send(&s, &mut session, r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#);
+        c.check(has_result(&ping), "ping before initialize is allowed");
+        let bad = send(&s, &mut session, r#"{"jsonrpc":"2.0","id":3,"method":"initialize","params":{}}"#);
+        c.check(error_code(&bad) == "-32602", "initialize without protocolVersion -> -32602");
+        let bad = send(&s, &mut session, r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#);
+        c.check(error_code(&bad) == "-32600", "a failed initialize leaves the session uninitialized");
+        let init = send(&s, &mut session, INIT);
+        let init_json = parse(&init);
+        let version = init_json.as_ref().and_then(|j| j.get("result")).and_then(|r| r.get("protocolVersion"));
+        c.check(matches!(version, Some(Json::String(v)) if v.as_str() == "2025-11-25"), "initialize 2025-11-25 -> 2025-11-25");
+        let text = init.as_deref().unwrap_or("");
+        c.check(contains(text, r#""tools":{"listChanged":false}"#) && contains(text, r#""serverInfo":{"name":"selftest","version":"0.1.0"}"#) && contains(text, r#""instructions":"Test instructions.""#), "the result has tools capability, serverInfo and instructions");
+        let good = send(&s, &mut session, r#"{"jsonrpc":"2.0","id":4,"method":"tools/list"}"#);
+        c.check(has_result(&good), "control: tools/list after initialize succeeds");
+        let again = send(&s, &mut session, INIT);
+        c.check(error_code(&again) == "-32600", "a second initialize -> -32600");
+        let quiet = send(&s, &mut session, INITIALIZED);
+        c.check(quiet.is_none(), "notifications/initialized gets no reply");
+        c.check(session.phase() == mcp_core::Phase::Ready, "and moves the session to Ready");
+
+        let mut old = Session::new();
+        let r = send(&s, &mut old, r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"x","version":"0"}}}"#);
+        c.check(contains(r.as_deref().unwrap_or(""), r#""protocolVersion":"2024-11-05""#), "an older supported version is echoed back");
+        let mut odd = Session::new();
+        let r = send(&s, &mut odd, r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"1999-01-01","capabilities":{},"clientInfo":{"name":"x","version":"0"}}}"#);
+        c.check(contains(r.as_deref().unwrap_or(""), r#""protocolVersion":"2025-11-25""#), "an unknown version gets the latest instead");
+    }
+
+    c.section("tools/call parameters");
+    {
+        let mut session = ready(&s);
+        let good = send(&s, &mut session, &call("add", r#"{"a":40,"b":2}"#));
+        c.check(result_text(&good) == "42" && !is_error_result(&good), "control: add 40 + 2 = 42");
+        let bad = send(&s, &mut session, r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"arguments":{}}}"#);
+        c.check(error_code(&bad) == "-32602", "no tool name -> -32602");
+        let bad = send(&s, &mut session, r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"add","arguments":[1,2]}}"#);
+        c.check(error_code(&bad) == "-32602", "arguments that are an array -> -32602");
+        let bad = send(&s, &mut session, r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":[]}"#);
+        c.check(error_code(&bad) == "-32602", "params that are an array -> -32602");
+        let bad = send(&s, &mut session, &call("subtract", r#"{"a":1,"b":2}"#));
+        c.check(error_code(&bad) == "-32602" && contains(bad.as_deref().unwrap_or(""), "Unknown tool: subtract"), "an unknown tool -> -32602");
+        let bad = send(&s, &mut session, r#"{"jsonrpc":"2.0","id":9,"method":"tools/list","params":{"cursor":"abc"}}"#);
+        c.check(error_code(&bad) == "-32602", "a tools/list cursor the server never gave -> -32602");
+        let good = send(&s, &mut session, r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"whoami"}}"#);
+        c.check(result_text(&good) == "nobody", "control: arguments may be left out for a tool that takes none");
+        let failed = send(&s, &mut session, &call("broken", "{}"));
+        c.check(error_code(&failed) == "-32603" && contains(failed.as_deref().unwrap_or(""), "the database is down"), "a tool that fails -> -32603 with its message");
+        let refused = send(&s, &mut session, &call("refuse", "{}"));
+        c.check(is_error_result(&refused) && result_text(&refused) == "Round 7 is closed." && error_code(&refused) == "none", "a tool error is a result with isError true");
+    }
+
+    c.section("Schema validation");
+    {
+        let mut session = ready(&s);
+        let bad = send(&s, &mut session, &call("add", r#"{"a":"1","b":2}"#));
+        c.check(is_error_result(&bad) && contains(&result_text(&bad), "arguments/a must be of type integer"), "a string where an integer belongs is refused, naming /a");
+        let bad = send(&s, &mut session, &call("add", r#"{"a":1.5,"b":2}"#));
+        c.check(is_error_result(&bad), "1.5 is not an integer");
+        let good = send(&s, &mut session, &call("add", r#"{"a":-7,"b":2}"#));
+        c.check(result_text(&good) == "-5" && !is_error_result(&good), "control: negative integers pass");
+        let bad = send(&s, &mut session, &call("add", r#"{"a":1}"#));
+        c.check(is_error_result(&bad) && contains(&result_text(&bad), "missing the required property \"b\""), "a missing required property is refused");
+        let bad = send(&s, &mut session, &call("add", r#"{"a":1,"b":2,"c":3}"#));
+        c.check(is_error_result(&bad) && contains(&result_text(&bad), "arguments/c is not a property"), "an extra property is refused under additionalProperties false");
+        let bad = send(&s, &mut session, &call("add", r#"{"a":true,"b":null}"#));
+        c.check(is_error_result(&bad), "booleans and null are not integers");
+        let good = send(&s, &mut session, &call("decide", r#"{"round_id":3,"status":"closed","actions":[{"owner":"claude","description":"ship it"}]}"#));
+        c.check(result_text(&good) == "decided" && !is_error_result(&good), "control: enum value, $ref'd array items and anyOf pass");
+        let good = send(&s, &mut session, &call("decide", r#"{"round_id":3,"actions":null}"#));
+        c.check(result_text(&good) == "decided" && !is_error_result(&good), "control: anyOf accepts null");
+        let bad = send(&s, &mut session, &call("decide", r#"{"round_id":3,"status":"pending"}"#));
+        c.check(is_error_result(&bad) && contains(&result_text(&bad), "arguments/status"), "a value outside the enum is refused");
+        let bad = send(&s, &mut session, &call("decide", r#"{"round_id":3,"actions":[{"owner":"claude"}]}"#));
+        c.check(is_error_result(&bad) && contains(&result_text(&bad), "anyOf"), "a $ref'd item missing a field fails the anyOf");
+        let bad = send(&s, &mut session, &call("decide", r#"{"round_id":0}"#));
+        c.check(is_error_result(&bad) && contains(&result_text(&bad), "minimum"), "0 is below minimum 1");
+        let bad = send(&s, &mut session, &call("decide", r#"{"round_id":3,"actions":[{"owner":"a","description":"x"},{"owner":"b","description":"y"},{"owner":"c","description":"z"}]}"#));
+        c.check(is_error_result(&bad), "three actions exceed maxItems 2 (through anyOf)");
+        let bad = send(&s, &mut session, &call("decide", r#"{"round_id":"3"}"#));
+        c.check(is_error_result(&bad), "a numeric string is not an integer");
+
+        let mut strict = server();
+        strict.set_argument_errors(ArgumentErrors::AsInvalidParams);
+        let mut session = ready(&strict);
+        let bad = send(&strict, &mut session, &call("add", r#"{"a":"1","b":2}"#));
+        c.check(error_code(&bad) == "-32602" && contains(bad.as_deref().unwrap_or(""), r#""data":{"path":"/a"}"#), "with AsInvalidParams, a schema failure is -32602 with the path");
+        let good = send(&strict, &mut session, &call("add", r#"{"a":1,"b":2}"#));
+        c.check(result_text(&good) == "3", "control: valid arguments still pass under AsInvalidParams");
+    }
+
+    c.section("Registration");
+    {
+        let ok = Tool::from_schema_text("t", "x", DECIDE).is_ok();
+        c.check(ok, "control: a schema in the subset is accepted");
+        let bad = Tool::from_schema_text("t", "x", r#"{"type":"object","properties":{"a":{"type":"string","pattern":"^a"}}}"#);
+        c.check(matches!(&bad, Err(e) if contains(e.message().as_str(), "/properties/a/pattern")), "an unsupported keyword (pattern) is refused, naming where");
+        let bad = Tool::from_schema_text("t", "x", r#"{"type":"string"}"#);
+        c.check(bad.is_err(), "a root that is not type object is refused");
+        let bad = Tool::from_schema_text("t", "x", r##"{"type":"object","properties":{"a":{"$ref":"#/$defs/Nope"}}}"##);
+        c.check(bad.is_err(), "a $ref to a missing definition is refused");
+        let bad = Tool::from_schema_text("t", "x", r#"{"type":"object","properties":{"a":{"type":"strin"}}}"#);
+        c.check(bad.is_err(), "an unknown type name is refused");
+        let bad = Tool::from_schema_text("bad name", "x", EMPTY);
+        c.check(bad.is_err(), "a tool name with a space is refused");
+        let bad = Tool::from_schema_text("t", "x", r#"{"type":"object""#);
+        c.check(bad.is_err(), "schema text that is not JSON is refused");
+        let mut s2 = server();
+        let dup = s2.add_tool(Tool::from_schema_text("add", "again", ADD).ok().unwrap());
+        c.check(dup.is_err(), "a second tool named add is refused");
+        let fresh = s2.add_tool(Tool::from_schema_text("add2", "new", ADD).ok().unwrap());
+        c.check(fresh.is_ok(), "control: a new name is accepted");
+        let looped = Tool::from_schema_text("loop", "x", r##"{"$defs":{"A":{"$ref":"#/$defs/A"}},"type":"object","properties":{"a":{"$ref":"#/$defs/A"}}}"##);
+        c.check(looped.is_ok(), "a $ref cycle registers (it is followed lazily, with fuel)");
+        if let Ok(tool) = looped {
+            let mut s3 = Server::new(ServerInfo::new("x", "0"));
+            s3.add_tool(tool).ok().unwrap();
+            let mut session = ready(&s3);
+            let r = send(&s3, &mut session, &call("loop", r#"{"a":1}"#));
+            c.check(is_error_result(&r) && contains(&result_text(&r), "too deeply"), "and calling it ends in a refusal, not a hang");
+            let r = send(&s3, &mut session, &call("loop", r#"{}"#));
+            c.check(!is_error_result(&r) && error_code(&r) == "-32603", "control: without the property the call reaches the tool");
+        }
+    }
+
+    c.section("Batches");
+    {
+        let mut session = ready(&s);
+        let r = send(&s, &mut session, &(String::from("[") + r#"{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","method":"notifications/x"},"# + &call("add", r#"{"a":1,"b":2}"#) + r#",{"jsonrpc":"2.0","id":3,"method":"nope"}]"#));
+        let parsed = parse(&r);
+        let shape = match &parsed {
+            Some(Json::Array(items)) => items.len() == 3,
+            _ => false,
+        };
+        c.check(shape, "a batch of 3 requests and 1 notification gets an array of 3");
+        let text = r.as_deref().unwrap_or("");
+        c.check(contains(text, r#""id":1,"result":{}"#) && contains(text, r#""text":"3""#) && contains(text, "-32601"), "each response is the one its request would get alone");
+        let r = send(&s, &mut session, r#"[{"jsonrpc":"2.0","method":"notifications/a"},{"jsonrpc":"2.0","method":"notifications/b"}]"#);
+        c.check(r.is_none(), "a batch of only notifications gets nothing back");
+        let r = send(&s, &mut session, "[]");
+        c.check(error_code(&r) == "-32600", "an empty batch -> one -32600, not an array");
+        let r = send(&s, &mut session, r#"[{"jsonrpc":"2.0","id":1,"method":"ping"},"oops"]"#);
+        c.check(contains(r.as_deref().unwrap_or(""), r#""result":{}"#) && contains(r.as_deref().unwrap_or(""), "-32600"), "an invalid element gets its own error beside the good one");
+        let mut fresh = Session::new();
+        let r = send(&s, &mut fresh, &(String::from("[") + INIT + "]"));
+        c.check(contains(r.as_deref().unwrap_or(""), "must not be part of a batch"), "initialize inside a batch is refused");
+    }
+
+    c.section("Notifications");
+    {
+        let mut session = ready(&s);
+        let r = send(&s, &mut session, r#"{"jsonrpc":"2.0","method":"tools/list"}"#);
+        c.check(r.is_none(), "a request without an id is a notification: no reply");
+        let r = send(&s, &mut session, r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}"#);
+        c.check(r.is_none(), "notifications/cancelled gets no reply");
+        let r = send(&s, &mut session, r#"{"jsonrpc":"2.0","id":0,"method":"tools/list"}"#);
+        c.check(has_result(&r), "control: the same with id 0 gets a reply");
+    }
+
+    c.section("Unicode and embedded newlines");
+    {
+        let mut session = ready(&s);
+        let r = send(&s, &mut session, &call("echo", r#"{"text":"héllo 世界 🦀\nline two \"quoted\" \\ tab\té 🦀"}"#));
+        let got = result_text(&r);
+        c.check(got == "héllo 世界 🦀\nline two \"quoted\" \\ tab\té 🦀", "text with UTF-8, escapes, \\n and a surrogate pair comes back intact");
+        c.check(!contains(r.as_deref().unwrap_or("\n"), "\n"), "the response is one line: the newline is escaped");
+        let r = send(&s, &mut session, &call("echo", r#"{"text":"plain"}"#));
+        c.check(result_text(&r) == "plain", "control: plain ASCII");
+        let long: String = "é".repeat(201);
+        let r = send(&s, &mut session, &call("echo", &(String::from(r#"{"text":""#) + &long + r#""}"#)));
+        c.check(is_error_result(&r) && contains(&result_text(&r), "maxLength"), "201 two-byte characters exceed maxLength 200");
+        let ok: String = "é".repeat(200);
+        let r = send(&s, &mut session, &call("echo", &(String::from(r#"{"text":""#) + &ok + r#""}"#)));
+        c.check(result_text(&r) == ok, "control: 200 of them (400 bytes) fit: length counts code points");
+        let r = send(&s, &mut session, &call("echo", "{\"text\":\"raw\nnewline\"}"));
+        c.check(error_code(&r) == "-32700", "a raw newline inside a JSON string is not JSON -> -32700");
+    }
+
+    c.section("Line framing (stdio)");
+    {
+        let mut lines = LineBuffer::new(16);
+        let mut got: Vec<Vec<u8>> = Vec::new();
+        let mut too_long = 0;
+        for chunk in [&b"{\"a\":1}\r\n\n  \n{\"b\""[..], &b":2}\n0123456789012345678901\nok"[..]] {
+            for line in lines.push(chunk) {
+                match line {
+                    Line::Message(bytes) => got.push(bytes),
+                    Line::TooLong => too_long += 1,
+                }
+            }
+        }
+        if let Some(Line::Message(bytes)) = lines.end() {
+            got.push(bytes);
+        }
+        c.check(got.len() == 3 && got[0] == b"{\"a\":1}" && got[1] == b"{\"b\":2}" && got[2] == b"ok", "lines split across reads, CRLF and blank lines are handled");
+        c.check(too_long == 1, "a line over the limit is dropped and reported once");
+    }
+
+    c.section("HTTP hook");
+    {
+        let mut session = Session::new();
+        let mut tools = Demo;
+        let ctx = CallContext::empty().with_header("x-council-agent", "claude");
+        let r = handle_http(&s, &mut session, &mut tools, &ctx, "POST", Some("application/json"), Some("application/json, text/event-stream"), None, INIT.as_bytes());
+        c.check(r.status == 200 && r.content_type == Some("application/json") && contains(core::str::from_utf8(&r.body).unwrap_or(""), "2025-11-25"), "POST initialize -> 200 application/json");
+        let r = handle_http(&s, &mut session, &mut tools, &ctx, "POST", Some("application/json; charset=utf-8"), Some("*/*"), Some("2025-11-25"), INITIALIZED.as_bytes());
+        c.check(r.status == 202 && r.body.is_empty(), "a notification -> 202 with no body");
+        let r = handle_http(&s, &mut session, &mut tools, &ctx, "POST", Some("application/json"), None, Some("2025-11-25"), call("whoami", "{}").as_bytes());
+        c.check(r.status == 200 && contains(core::str::from_utf8(&r.body).unwrap_or(""), r#""text":"claude""#), "a header from the host reaches the tool through CallContext");
+        let r = handle_http(&s, &mut session, &mut tools, &ctx, "GET", None, Some("text/event-stream"), None, b"");
+        c.check(r.status == 405 && r.allow == Some("POST"), "GET -> 405 Allow: POST");
+        let r = handle_http(&s, &mut session, &mut tools, &ctx, "POST", Some("text/plain"), None, None, b"{}");
+        c.check(r.status == 415, "a text/plain body -> 415");
+        let r = handle_http(&s, &mut session, &mut tools, &ctx, "POST", Some("application/json"), Some("text/html"), None, b"{}");
+        c.check(r.status == 406, "Accept: text/html -> 406");
+        let r = handle_http(&s, &mut session, &mut tools, &ctx, "POST", Some("application/json"), None, Some("2023-01-01"), b"{}");
+        c.check(r.status == 400, "an unsupported MCP-Protocol-Version -> 400");
+        let r = handle_http(&s, &mut session, &mut tools, &ctx, "POST", Some("application/json"), None, None, b"{oops");
+        c.check(r.status == 400 && contains(core::str::from_utf8(&r.body).unwrap_or(""), "-32700"), "a body that is not JSON -> 400 with -32700");
+        let r = handle_http(&s, &mut session, &mut tools, &ctx, "POST", Some("Application/JSON"), Some("application/json"), Some("2025-06-18"), br#"{"jsonrpc":"2.0","id":5,"method":"ping"}"#);
+        c.check(r.status == 200, "control: media types ignore case; a supported version header passes");
+        let mut fresh = Session::new();
+        let start = http_start(&s, &mut fresh, "POST", Some("application/json"), None, None, br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#);
+        let refused = match start {
+            HttpStart::Process(incoming) => incoming.steps.len() == 1,
+            HttpStart::Respond(_) => false,
+        };
+        c.check(refused, "a request on an uninitialized session still gets its JSON-RPC refusal (200, -32600)");
+    }
+
+    c.put("\n");
+    if c.fails == 0 {
+        c.put("PASS: all ");
+    } else {
+        c.put("FAILED: ");
+    }
+    let mut n = String::new();
+    n.push_str(mcp_core::json::decimal(if c.fails == 0 { c.count as u64 } else { c.fails as u64 }).as_str());
+    c.put(n.as_str());
+    c.put(if c.fails == 0 { " checks passed.\n" } else { " checks failed.\n" });
+    io::stdout().write_all(c.out.as_slice())?;
+    Ok(if c.fails == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+}

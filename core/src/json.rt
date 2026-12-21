@@ -1,0 +1,91 @@
+//! Small builders for `coilson` values, so the rest of the crate reads as data.
+
+use coilson::{Json, Number};
+
+/// A JSON string.
+pub fn text(value: &str) -> Json {
+    Json::String(String::from(value))
+}
+
+/// A JSON number from its decimal text, or `null` if the text is not a JSON number.
+/// Every caller in this crate passes digits it made itself, so the `null` is never seen.
+pub fn number(digits: &str) -> Json {
+    match Number::new(digits) {
+        Some(value) => Json::Number(value),
+        None => Json::Null,
+    }
+}
+
+/// A JSON number from a `u64`.
+pub fn unsigned(value: u64) -> Json {
+    let digits = decimal(value);
+    number(digits.as_str())
+}
+
+/// The decimal digits of `value`.
+pub fn decimal(value: u64) -> String {
+    let mut backwards: Vec<u8> = Vec::new();
+    let mut rest = value;
+    'digits: while rest >= 10 {
+        let digit = (rest % 10) as u8;
+        backwards.push(digit + 48);
+        rest = rest / 10;
+    }
+    let last = rest as u8;
+    backwards.push(last + 48);
+    let mut forwards: Vec<u8> = Vec::new();
+    let mut left = backwards.len();
+    'reverse: while left > 0 {
+        left -= 1;
+        forwards.push(backwards[left]);
+    }
+    match String::from_utf8(forwards) {
+        Ok(digits) => digits,
+        Err(_) => String::new(),
+    }
+}
+
+/// An object, built member by member.
+#[derive(Drop)]
+pub struct Object {
+    members: Vec<(String, Json)>,
+}
+
+impl Object {
+    pub fn new() -> Object {
+        Object { members: Vec::new() }
+    }
+
+    /// Adds a member. Names are not checked for repeats: callers add each name once.
+    pub fn put(&mut self, name: &str, value: Json) {
+        self.members.push((String::from(name), value));
+    }
+
+    /// Adds a string member.
+    pub fn put_text(&mut self, name: &str, value: &str) {
+        self.members.push((String::from(name), text(value)));
+    }
+
+    pub fn build(self) -> Json {
+        let Object { members } = self;
+        Json::Object(members)
+    }
+}
+
+/// `{}`.
+pub fn empty_object() -> Json {
+    Json::Object(Vec::new())
+}
+
+/// Whether two byte strings are equal.
+pub fn same_bytes(left: &[u8], right: &[u8]) -> bool {
+    left == right
+}
+
+/// The string if `value` is a JSON string.
+pub fn as_text(value: &Json) -> Option<&str> {
+    match value {
+        Json::String(string) => Some(string.as_str()),
+        _ => None,
+    }
+}

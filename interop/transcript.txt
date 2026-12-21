@@ -1,0 +1,22 @@
+-> {"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"mcp","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{}}}}
+<- {"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"Method not found: server/discover"}}
+-> {"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"mcp","version":"0.1.0"}}}
+<- {"jsonrpc":"2.0","id":2,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"rattle-mcp-demo","title":"rattle-mcp demo","version":"0.1.0"},"instructions":"Demo tools. Arguments are checked against each tool's schema."}}
+-> {"jsonrpc":"2.0","method":"notifications/initialized"}
+-> {"jsonrpc":"2.0","id":3,"method":"tools/list"}
+<- {"jsonrpc":"2.0","id":3,"result":{"tools":[{"name":"echo","description":"Say the text back.","inputSchema":{"type":"object","properties":{"text":{"type":"string","description":"What to say back"}},"required":["text"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}},{"name":"add","description":"Add two integers.","inputSchema":{"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"integer"}},"required":["a","b"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}},{"name":"list_rounds","description":"List rounds: open ones (default), closed ones, or all.","inputSchema":{"type":"object","properties":{"status":{"enum":["open","closed","all"],"type":"string","default":"open","title":"Status"},"limit":{"type":"integer","default":10,"minimum":1,"maximum":100,"title":"Limit"}},"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}},{"name":"post_decision","title":"Post decision","description":"Post a recommendation with up to 6 actions.","inputSchema":{"$defs":{"ProposedAction":{"type":"object","title":"ProposedAction","properties":{"owner":{"type":"string","description":"Who should do it"},"description":{"type":"string","minLength":1}},"required":["owner","description"]}},"type":"object","properties":{"round_id":{"type":"integer","title":"Round Id"},"recommendation":{"type":"string","minLength":1,"title":"Recommendation"},"actions":{"anyOf":[{"type":"array","items":{"$ref":"#/$defs/ProposedAction"},"maxItems":6},{"type":"null"}],"default":null}},"required":["round_id","recommendation"]},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false}},{"name":"whoami","description":"Who you are.","inputSchema":{"type":"object","additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}}]}}
+-> {"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"echo","arguments":{"text":"héllo 世界 🦀\nsecond line"}}}
+<- {"jsonrpc":"2.0","id":4,"result":{"content":[{"type":"text","text":"héllo 世界 🦀\nsecond line"}],"isError":false}}
+-> {"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"add","arguments":{"a":40,"b":2}}}
+<- {"jsonrpc":"2.0","id":5,"result":{"content":[{"type":"text","text":"42"}],"isError":false}}
+-> {"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"add","arguments":{"a":"40","b":2}}}
+<- {"jsonrpc":"2.0","id":6,"result":{"content":[{"type":"text","text":"Input validation error: arguments/a must be of type integer"}],"isError":true}}
+-> {"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"post_decision","arguments":{"round_id":7,"recommendation":"Ship it.","actions":[{"owner":"claude","description":"Tag v0.1.0"}]}}}
+<- {"jsonrpc":"2.0","id":7,"result":{"content":[{"type":"text","text":"Decision recorded for round 7 with 1 action(s): Ship it."}],"isError":false}}
+-> {"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"list_rounds","arguments":{}}}
+<- {"jsonrpc":"2.0","id":8,"result":{"content":[{"type":"text","text":"No open rounds (limit 10)."}],"isError":false}}
+-> {"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"no_such_tool","arguments":{}}}
+<- {"jsonrpc":"2.0","id":9,"error":{"code":-32602,"message":"Unknown tool: no_such_tool"}}
+-> {"jsonrpc":"2.0","id":10,"method":"ping"}
+<- {"jsonrpc":"2.0","id":10,"result":{}}
+## server exited with status 0

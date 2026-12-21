@@ -1,0 +1,82 @@
+//! The lifecycle as a decision table, with its contract.
+//!
+//! Before `initialize` succeeds, only `initialize` and `ping` go through. After it,
+//! `initialize` is refused. An unknown method is "not found" in every phase: that comes
+//! first, so a client that probes a method this server lacks (the Python SDK probes
+//! `server/discover`) gets -32601 and falls back to `initialize`.
+
+/// Where a session is.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum Phase {
+    /// No successful `initialize` yet.
+    New,
+    /// `initialize` answered; `notifications/initialized` not seen yet.
+    Initialized,
+    /// `notifications/initialized` seen.
+    Ready,
+}
+
+/// The methods this server knows.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum Method {
+    Initialize,
+    Ping,
+    ToolsList,
+    ToolsCall,
+    Other,
+}
+
+/// What to do with a request.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum Gate {
+    Proceed,
+    NotFound,
+    NotInitialized,
+    AlreadyInitialized,
+}
+
+pub fn method_of(name: &str) -> Method {
+    if name == "initialize" {
+        Method::Initialize
+    } else if name == "ping" {
+        Method::Ping
+    } else if name == "tools/list" {
+        Method::ToolsList
+    } else if name == "tools/call" {
+        Method::ToolsCall
+    } else {
+        Method::Other
+    }
+}
+
+/// Whether a request of `method` may run in `phase`.
+pub fn gate(phase: Phase, method: Method) -> Gate
+    ensures unknown { method ≡ types.lifecycle-Method.Other → result ≡ types.lifecycle-Gate.NotFound }
+    ensures refused {
+        phase ≡ types.lifecycle-Phase.New
+        → result ≡ types.lifecycle-Gate.Proceed
+        → (method ≡ types.lifecycle-Method.Initialize) ⊎ (method ≡ types.lifecycle-Method.Ping)
+    }
+    ensures once {
+        phase ≢ types.lifecycle-Phase.New
+        → method ≡ types.lifecycle-Method.Initialize
+        → result ≡ types.lifecycle-Gate.AlreadyInitialized
+    }
+    ensures open {
+        phase ≢ types.lifecycle-Phase.New → method ≢ types.lifecycle-Method.Initialize → method ≢ types.lifecycle-Method.Other
+        → result ≡ types.lifecycle-Gate.Proceed
+    }
+{
+    match method {
+        Method::Other => Gate::NotFound,
+        Method::Ping => Gate::Proceed,
+        Method::Initialize => match phase {
+            Phase::New => Gate::Proceed,
+            _ => Gate::AlreadyInitialized,
+        },
+        _ => match phase {
+            Phase::New => Gate::NotInitialized,
+            _ => Gate::Proceed,
+        },
+    }
+}

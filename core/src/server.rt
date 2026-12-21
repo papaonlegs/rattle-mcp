@@ -1,0 +1,602 @@
+//! The MCP server: its tools, a session's lifecycle, and what each message becomes.
+//!
+//! [`receive`] turns one transport message (a JSON-RPC message or a batch) into
+//! [`Step`]s. A step is a finished response, or a [`ToolCall`] whose arguments have
+//! passed the tool's schema; the IO shell runs the tool and hands the outcome to
+//! [`complete`]. [`finish`] joins the responses into the text to send, if any.
+
+use coilson::{Json, read, write};
+
+use crate::json::{Object, empty_object, text};
+use crate::lifecycle::{Gate, Method, Phase, gate, method_of};
+use crate::rpc::{ErrorCode, Id, Message, Notification, Request, failure, interpret, success};
+use crate::schema::{MAX_SCHEMA_DEPTH, SchemaProblem, Violation, check_input_schema, validate};
+
+/// The newest protocol version, which the server offers when it does not know the
+/// client's.
+pub const LATEST_PROTOCOL_VERSION: &str = "2025-11-25";
+
+/// The versions of the `initialize` handshake this server speaks, newest first.
+pub const PROTOCOL_VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+
+/// Picks the version to answer `initialize` with: the client's if it is one of
+/// [`PROTOCOL_VERSIONS`], and otherwise the latest.
+pub fn negotiate(requested: &str) -> &'static str {
+    let mut index: usize = 0;
+    'version: while index < PROTOCOL_VERSIONS.len() {
+        if PROTOCOL_VERSIONS[index] == requested {
+            return PROTOCOL_VERSIONS[index];
+        }
+        index += 1;
+    }
+    LATEST_PROTOCOL_VERSION
+}
+
+/// Whether `version` is one of [`PROTOCOL_VERSIONS`].
+pub fn is_supported(version: &str) -> bool {
+    let mut index: usize = 0;
+    'version: while index < PROTOCOL_VERSIONS.len() {
+        if PROTOCOL_VERSIONS[index] == version {
+            return true;
+        }
+        index += 1;
+    }
+    false
+}
+
+/// What the server says about itself in `initialize`.
+#[derive(Drop)]
+pub struct ServerInfo {
+    pub name: String,
+    pub version: String,
+    /// A display name.
+    pub title: Option<String>,
+    /// Instructions for the model, sent once in the `initialize` result.
+    pub instructions: Option<String>,
+}
+
+impl ServerInfo {
+    pub fn new(name: &str, version: &str) -> ServerInfo {
+        ServerInfo { name: String::from(name), version: String::from(version), title: None, instructions: None }
+    }
+}
+
+/// The tool annotations of the MCP spec. `None` leaves a hint out.
+#[derive(Clone, Copy, Drop)]
+pub struct Annotations {
+    pub read_only: Option<bool>,
+    pub destructive: Option<bool>,
+    pub idempotent: Option<bool>,
+    pub open_world: Option<bool>,
+}
+
+impl Annotations {
+    /// No hints.
+    pub fn none() -> Annotations {
+        Annotations { read_only: None, destructive: None, idempotent: None, open_world: None }
+    }
+
+    fn is_empty(self) -> bool {
+        self.read_only.is_none() && self.destructive.is_none() && self.idempotent.is_none() && self.open_world.is_none()
+    }
+
+    fn to_json(self) -> Json {
+        let mut hints = Object::new();
+        put_hint(&mut hints, "readOnlyHint", self.read_only);
+        put_hint(&mut hints, "destructiveHint", self.destructive);
+        put_hint(&mut hints, "idempotentHint", self.idempotent);
+        put_hint(&mut hints, "openWorldHint", self.open_world);
+        hints.build()
+    }
+}
+
+fn put_hint(hints: &mut Object, name: &str, hint: Option<bool>) {
+    match hint {
+        Some(value) => hints.put(name, Json::Bool(value)),
+        None => {}
+    }
+}
+
+/// Why a tool could not be registered.
+#[derive(Drop)]
+pub enum RegisterError {
+    /// The name is not 1 to 128 of `A-Z a-z 0-9 _ - .`, as the spec recommends.
+    BadName,
+    /// The schema text is not JSON.
+    NotJson,
+    /// The schema is outside the supported subset; see [`crate::schema`].
+    Schema(SchemaProblem),
+    /// A tool of that name is already registered.
+    Duplicate,
+}
+
+impl RegisterError {
+    /// A one-line description.
+    pub fn message(&self) -> String {
+        match self {
+            RegisterError::BadName => String::from("tool names are 1 to 128 of A-Z a-z 0-9 _ - ."),
+            RegisterError::NotJson => String::from("the input schema is not JSON"),
+            RegisterError::Duplicate => String::from("a tool of that name is already registered"),
+            RegisterError::Schema(found) => {
+                let mut out = String::from("input schema at \"");
+                out.push_str(found.path.as_str());
+                out.push_str("\": ");
+                out.push_str(found.message.as_str());
+                out
+            }
+        }
+    }
+}
+
+/// A tool: its name, what it is for, and the JSON Schema its arguments must meet.
+#[derive(Drop)]
+pub struct Tool {
+    name: String,
+    title: Option<String>,
+    description: String,
+    input_schema: Json,
+    annotations: Annotations,
+}
+
+fn is_tool_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 128 {
+        return false;
+    }
+    'byte: for &byte in bytes {
+        let is_letter = (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122);
+        let is_digit = byte >= 48 && byte <= 57;
+        let is_mark = byte == 95 || byte == 45 || byte == 46;
+        if !(is_letter || is_digit || is_mark) {
+            return false;
+        }
+    }
+    true
+}
+
+impl Tool {
+    /// A tool whose input schema is given as a value. The schema is checked here.
+    pub fn new(name: &str, description: &str, input_schema: Json) -> Result<Tool, RegisterError> {
+        if !is_tool_name(name) {
+            return Err(RegisterError::BadName);
+        }
+        if let Err(found) = check_input_schema(&input_schema) {
+            return Err(RegisterError::Schema(found));
+        }
+        Ok(Tool {
+            name: String::from(name),
+            title: None,
+            description: String::from(description),
+            input_schema,
+            annotations: Annotations::none(),
+        })
+    }
+
+    /// A tool whose input schema is given as JSON text.
+    pub fn from_schema_text(name: &str, description: &str, schema: &str) -> Result<Tool, RegisterError> {
+        match read(schema.as_bytes()) {
+            Some(value) => Tool::new(name, description, value),
+            None => Err(RegisterError::NotJson),
+        }
+    }
+
+    pub fn with_title(self, title: &str) -> Tool {
+        let Tool { name, title: _, description, input_schema, annotations } = self;
+        Tool { name, title: Some(String::from(title)), description, input_schema, annotations }
+    }
+
+    pub fn with_annotations(self, annotations: Annotations) -> Tool {
+        let Tool { name, title, description, input_schema, annotations: _ } = self;
+        Tool { name, title, description, input_schema, annotations }
+    }
+
+    pub fn name(&self) -> &str {
+        self.name.as_str()
+    }
+
+    pub fn input_schema(&self) -> &Json {
+        &self.input_schema
+    }
+
+    /// The tool as `tools/list` shows it.
+    pub fn to_json(&self) -> Json {
+        let mut tool = Object::new();
+        tool.put_text("name", self.name.as_str());
+        match &self.title {
+            Some(title) => tool.put_text("title", title.as_str()),
+            None => {}
+        }
+        tool.put_text("description", self.description.as_str());
+        tool.put("inputSchema", self.input_schema.clone());
+        if !self.annotations.is_empty() {
+            tool.put("annotations", self.annotations.to_json());
+        }
+        tool.build()
+    }
+
+    /// Checks arguments against the input schema.
+    pub fn check_arguments(&self, arguments: &Json) -> Result<(), Violation> {
+        validate(&self.input_schema, &self.input_schema, arguments, "", MAX_SCHEMA_DEPTH)
+    }
+}
+
+/// What `tools/call` does with arguments that fail the schema.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum ArgumentErrors {
+    /// A tool result with `isError: true`, which the 2025-11-25 spec asks for, so that
+    /// the model can read the message and try again. The default.
+    AsToolResult,
+    /// A JSON-RPC error -32602 (Invalid params).
+    AsInvalidParams,
+}
+
+/// The server: who it is, and its tools. It holds no per-client state; see [`Session`].
+#[derive(Drop)]
+pub struct Server {
+    info: ServerInfo,
+    tools: Vec<Tool>,
+    argument_errors: ArgumentErrors,
+}
+
+impl Server {
+    pub fn new(info: ServerInfo) -> Server {
+        Server { info, tools: Vec::new(), argument_errors: ArgumentErrors::AsToolResult }
+    }
+
+    /// Adds a tool, unless one of the same name is there.
+    pub fn add_tool(&mut self, tool: Tool) -> Result<(), RegisterError> {
+        if self.find(tool.name.as_str()).is_some() {
+            return Err(RegisterError::Duplicate);
+        }
+        self.tools.push(tool);
+        Ok(())
+    }
+
+    pub fn set_argument_errors(&mut self, choice: ArgumentErrors) {
+        self.argument_errors = choice;
+    }
+
+    pub fn tools(&self) -> &[Tool] {
+        self.tools.as_slice()
+    }
+
+    /// The tool of this name.
+    pub fn find(&self, name: &str) -> Option<&Tool> {
+        'tool: for tool in &self.tools {
+            if tool.name.as_str() == name {
+                return Some(tool);
+            }
+        }
+        None
+    }
+}
+
+/// One client's state: where it is in the lifecycle, and the version agreed.
+#[derive(Drop)]
+pub struct Session {
+    phase: Phase,
+    version: Option<&'static str>,
+}
+
+impl Session {
+    pub fn new() -> Session {
+        Session { phase: Phase::New, version: None }
+    }
+
+    pub fn phase(&self) -> Phase {
+        self.phase
+    }
+
+    /// The version `initialize` agreed on.
+    pub fn protocol_version(&self) -> Option<&'static str> {
+        self.version
+    }
+}
+
+/// A tool call whose arguments met the tool's schema. The shell runs it.
+#[derive(Drop)]
+pub struct ToolCall {
+    pub id: Id,
+    pub name: String,
+    pub arguments: Json,
+}
+
+/// What one request became.
+#[derive(Drop)]
+pub enum Step {
+    /// The response, ready to send.
+    Reply(Json),
+    /// A tool to run; [`complete`] makes its response.
+    Call(ToolCall),
+}
+
+/// Everything one transport message asks for, in order.
+#[derive(Drop)]
+pub struct Incoming {
+    pub steps: Vec<Step>,
+    /// The message was a batch, so the responses go back as an array.
+    pub batch: bool,
+}
+
+/// Reads one transport message: a JSON-RPC message, or a batch of them.
+pub fn receive(server: &Server, session: &mut Session, message: &[u8]) -> Incoming {
+    let mut steps: Vec<Step> = Vec::new();
+    match read(message) {
+        None => {
+            steps.push(Step::Reply(failure(None, ErrorCode::ParseError, "Parse error", None)));
+            Incoming { steps, batch: false }
+        }
+        Some(Json::Array(items)) => {
+            if items.is_empty() {
+                steps.push(Step::Reply(failure(None, ErrorCode::InvalidRequest, "Invalid Request: empty batch", None)));
+                return Incoming { steps, batch: false };
+            }
+            'item: for item in &items {
+                one(server, session, item, true, &mut steps);
+            }
+            Incoming { steps, batch: true }
+        }
+        Some(value) => {
+            one(server, session, &value, false, &mut steps);
+            Incoming { steps, batch: false }
+        }
+    }
+}
+
+fn one(server: &Server, session: &mut Session, value: &Json, in_batch: bool, steps: &mut Vec<Step>) {
+    match interpret(value) {
+        Err(response) => steps.push(Step::Reply(response)),
+        Ok(Message::Reply) => {}
+        Ok(Message::Notification(notification)) => notice(session, &notification),
+        Ok(Message::Request(request)) => {
+            let step = answer(server, session, request, in_batch);
+            steps.push(step);
+        }
+    }
+}
+
+/// A notification changes at most the phase, and is never answered.
+fn notice(session: &mut Session, notification: &Notification) {
+    if notification.method.as_str() == "notifications/initialized" && session.phase == Phase::Initialized {
+        session.phase = Phase::Ready;
+    }
+}
+
+fn answer(server: &Server, session: &mut Session, request: Request, in_batch: bool) -> Step {
+    let method = method_of(request.method.as_str());
+    match gate(session.phase, method) {
+        Gate::NotFound => {
+            let mut message = String::from("Method not found: ");
+            message.push_str(request.method.as_str());
+            Step::Reply(failure(Some(&request.id), ErrorCode::MethodNotFound, message.as_str(), None))
+        }
+        Gate::NotInitialized => Step::Reply(failure(
+            Some(&request.id),
+            ErrorCode::InvalidRequest,
+            "Invalid Request: the server is not initialized; send initialize first",
+            None,
+        )),
+        Gate::AlreadyInitialized => Step::Reply(failure(
+            Some(&request.id),
+            ErrorCode::InvalidRequest,
+            "Invalid Request: the session is already initialized",
+            None,
+        )),
+        Gate::Proceed => match method {
+            Method::Initialize => {
+                if in_batch {
+                    Step::Reply(failure(
+                        Some(&request.id),
+                        ErrorCode::InvalidRequest,
+                        "Invalid Request: initialize must not be part of a batch",
+                        None,
+                    ))
+                } else {
+                    Step::Reply(initialize(server, session, &request))
+                }
+            }
+            Method::Ping => Step::Reply(success(&request.id, empty_object())),
+            Method::ToolsList => Step::Reply(list_tools(server, &request)),
+            Method::ToolsCall => call_tool(server, request),
+            Method::Other => Step::Reply(failure(Some(&request.id), ErrorCode::MethodNotFound, "Method not found", None)),
+        },
+    }
+}
+
+fn invalid_params(id: &Id, message: &str) -> Json {
+    failure(Some(id), ErrorCode::InvalidParams, message, None)
+}
+
+fn initialize(server: &Server, session: &mut Session, request: &Request) -> Json {
+    let requested = match &request.params {
+        Some(params) => match params.get("protocolVersion") {
+            Some(Json::String(version)) => version.clone(),
+            _ => return invalid_params(&request.id, "Invalid params: initialize needs a string \"protocolVersion\""),
+        },
+        None => return invalid_params(&request.id, "Invalid params: initialize needs params"),
+    };
+    let version = negotiate(requested.as_str());
+    session.phase = Phase::Initialized;
+    session.version = Some(version);
+
+    let mut tools = Object::new();
+    tools.put("listChanged", Json::Bool(false));
+    let mut capabilities = Object::new();
+    capabilities.put("tools", tools.build());
+
+    let mut about = Object::new();
+    about.put_text("name", server.info.name.as_str());
+    match &server.info.title {
+        Some(title) => about.put_text("title", title.as_str()),
+        None => {}
+    }
+    about.put_text("version", server.info.version.as_str());
+
+    let mut result = Object::new();
+    result.put_text("protocolVersion", version);
+    result.put("capabilities", capabilities.build());
+    result.put("serverInfo", about.build());
+    match &server.info.instructions {
+        Some(instructions) => result.put_text("instructions", instructions.as_str()),
+        None => {}
+    }
+    success(&request.id, result.build())
+}
+
+/// All tools on one page. The server never hands out a cursor, so any cursor is invalid.
+fn list_tools(server: &Server, request: &Request) -> Json {
+    if let Some(params) = &request.params {
+        if params.get("cursor").is_some() {
+            return invalid_params(&request.id, "Invalid params: unknown cursor");
+        }
+    }
+    let mut listed: Vec<Json> = Vec::new();
+    'tool: for tool in &server.tools {
+        listed.push(tool.to_json());
+    }
+    let mut result = Object::new();
+    result.put("tools", Json::Array(listed));
+    success(&request.id, result.build())
+}
+
+fn call_tool(server: &Server, request: Request) -> Step {
+    let Request { id, method: _, params } = request;
+    let Some(params) = params else {
+        return Step::Reply(invalid_params(&id, "Invalid params: tools/call needs params"));
+    };
+    let Json::Object(_) = &params else {
+        return Step::Reply(invalid_params(&id, "Invalid params: tools/call params must be an object"));
+    };
+    let name = match params.get("name") {
+        Some(Json::String(name)) => name.clone(),
+        _ => return Step::Reply(invalid_params(&id, "Invalid params: tools/call needs a string \"name\"")),
+    };
+    let arguments = match params.get("arguments") {
+        None => empty_object(),
+        Some(Json::Object(members)) => Json::Object(crate::rpc::clone_members(members)),
+        Some(_) => return Step::Reply(invalid_params(&id, "Invalid params: \"arguments\" must be an object")),
+    };
+    let Some(tool) = server.find(name.as_str()) else {
+        let mut message = String::from("Unknown tool: ");
+        message.push_str(name.as_str());
+        return Step::Reply(invalid_params(&id, message.as_str()));
+    };
+    match tool.check_arguments(&arguments) {
+        Ok(()) => Step::Call(ToolCall { id, name, arguments }),
+        Err(found) => Step::Reply(refuse_arguments(server.argument_errors, &id, &found)),
+    }
+}
+
+/// The message for arguments that fail the schema: `arguments/PATH: REASON`.
+pub fn violation_message(found: &Violation) -> String {
+    let mut message = String::from("Input validation error: arguments");
+    message.push_str(found.path.as_str());
+    message.push_str(" ");
+    message.push_str(found.message.as_str());
+    message
+}
+
+fn refuse_arguments(choice: ArgumentErrors, id: &Id, found: &Violation) -> Json {
+    let message = violation_message(found);
+    match choice {
+        ArgumentErrors::AsToolResult => success(id, ToolResult::error(message.as_str()).to_json()),
+        ArgumentErrors::AsInvalidParams => {
+            let mut data = Object::new();
+            data.put_text("path", found.path.as_str());
+            failure(Some(id), ErrorCode::InvalidParams, message.as_str(), Some(data.build()))
+        }
+    }
+}
+
+/// What a tool returned.
+#[derive(Drop)]
+pub struct ToolResult {
+    /// Content blocks, such as `{"type":"text","text":".."}`.
+    pub content: Vec<Json>,
+    /// `structuredContent`, if any.
+    pub structured: Option<Json>,
+    /// The tool failed in a way the model should see, such as bad input.
+    pub is_error: bool,
+}
+
+impl ToolResult {
+    /// One text block.
+    pub fn text(body: &str) -> ToolResult {
+        let mut content: Vec<Json> = Vec::new();
+        content.push(text_block(body));
+        ToolResult { content, structured: None, is_error: false }
+    }
+
+    /// One text block, marked as an error.
+    pub fn error(body: &str) -> ToolResult {
+        let mut content: Vec<Json> = Vec::new();
+        content.push(text_block(body));
+        ToolResult { content, structured: None, is_error: true }
+    }
+
+    /// Structured content, with its JSON text as a text block, as the spec suggests.
+    pub fn structured(value: Json) -> ToolResult {
+        let written = write(&value);
+        let body = match String::from_utf8(written) {
+            Ok(body) => body,
+            Err(_) => String::new(),
+        };
+        let mut content: Vec<Json> = Vec::new();
+        content.push(text_block(body.as_str()));
+        ToolResult { content, structured: Some(value), is_error: false }
+    }
+
+    pub fn to_json(self) -> Json {
+        let ToolResult { content, structured, is_error } = self;
+        let mut result = Object::new();
+        result.put("content", Json::Array(content));
+        match structured {
+            Some(value) => result.put("structuredContent", value),
+            None => {}
+        }
+        result.put("isError", Json::Bool(is_error));
+        result.build()
+    }
+}
+
+/// `{"type":"text","text":BODY}`.
+pub fn text_block(body: &str) -> Json {
+    let mut block = Object::new();
+    block.put_text("type", "text");
+    block.put("text", text(body));
+    block.build()
+}
+
+/// How a tool call ended.
+#[derive(Drop)]
+pub enum CallOutcome {
+    /// The tool ran; its result may still say `is_error`.
+    Done(ToolResult),
+    /// The server failed: a JSON-RPC error -32603 with this message.
+    Failed(String),
+}
+
+/// The response to a tool call.
+pub fn complete(call: ToolCall, outcome: CallOutcome) -> Json {
+    let ToolCall { id, name: _, arguments: _ } = call;
+    match outcome {
+        CallOutcome::Done(result) => success(&id, result.to_json()),
+        CallOutcome::Failed(message) => failure(Some(&id), ErrorCode::InternalError, message.as_str(), None),
+    }
+}
+
+/// The text to send for these responses: nothing when there are none (only
+/// notifications came in), an array for a batch, and otherwise the one response.
+pub fn finish(responses: Vec<Json>, batch: bool) -> Option<Vec<u8>> {
+    if responses.is_empty() {
+        return None;
+    }
+    if batch {
+        return Some(write(&Json::Array(responses)));
+    }
+    let mut responses = responses;
+    match responses.pop() {
+        Some(only) => Some(write(&only)),
+        None => None,
+    }
+}

@@ -1,0 +1,83 @@
+//! Newline-delimited framing for the stdio transport.
+//!
+//! A JSON text never holds a raw newline (one inside a string is escaped as `\n`), so
+//! each line is one message. A final `\r` is dropped, and blank lines are skipped. A
+//! line longer than the limit is dropped whole and reported once as [`Line::TooLong`],
+//! so memory stays bounded whatever the peer sends.
+
+/// The default longest line: 16 MiB.
+pub const MAX_LINE: usize = 16777216;
+
+#[derive(Drop)]
+pub enum Line {
+    /// One message's bytes.
+    Message(Vec<u8>),
+    /// A line over the limit, already thrown away.
+    TooLong,
+}
+
+/// Bytes that have come in but end no line yet.
+#[derive(Drop)]
+pub struct LineBuffer {
+    pending: Vec<u8>,
+    limit: usize,
+    overflowed: bool,
+}
+
+fn is_blank(bytes: &[u8]) -> bool {
+    'byte: for &byte in bytes {
+        if byte != 32 && byte != 9 && byte != 13 {
+            return false;
+        }
+    }
+    true
+}
+
+impl LineBuffer {
+    pub fn new(limit: usize) -> LineBuffer {
+        LineBuffer { pending: Vec::new(), limit, overflowed: false }
+    }
+
+    /// Takes more input, and gives the lines it ends, in order.
+    pub fn push(&mut self, bytes: &[u8]) -> Vec<Line> {
+        let mut lines: Vec<Line> = Vec::new();
+        'byte: for &byte in bytes {
+            if byte == 10 {
+                let line = core::mem::replace(&mut self.pending, Vec::new());
+                if self.overflowed {
+                    self.overflowed = false;
+                    lines.push(Line::TooLong);
+                } else if let Some(found) = finish_line(line) {
+                    lines.push(found);
+                }
+            } else if self.overflowed {
+            } else if self.pending.len() >= self.limit {
+                self.overflowed = true;
+                self.pending = Vec::new();
+            } else {
+                self.pending.push(byte);
+            }
+        }
+        lines
+    }
+
+    /// At the end of input: the last line, if it had no newline.
+    pub fn end(self) -> Option<Line> {
+        let LineBuffer { pending, limit: _, overflowed } = self;
+        if overflowed {
+            return Some(Line::TooLong);
+        }
+        finish_line(pending)
+    }
+}
+
+fn finish_line(line: Vec<u8>) -> Option<Line> {
+    if is_blank(line.as_slice()) {
+        return None;
+    }
+    let mut line = line;
+    if line.last() == Some(&13) {
+        line.pop();
+    }
+    Some(Line::Message(line))
+}

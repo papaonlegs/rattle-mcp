@@ -1,0 +1,208 @@
+//! JSON-RPC 2.0: reading one message, and building responses.
+//!
+//! A server that sends no requests of its own only ever answers, so a response object
+//! from the peer is read as [`Message::Reply`] and ignored.
+
+use coilson::{Json, Number};
+
+use crate::json::{Object, number};
+
+/// The five error codes JSON-RPC 2.0 reserves.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum ErrorCode {
+    /// -32700: the text is not JSON.
+    ParseError,
+    /// -32600: the JSON is not a valid request object.
+    InvalidRequest,
+    /// -32601: the method does not exist.
+    MethodNotFound,
+    /// -32602: the method's parameters are invalid.
+    InvalidParams,
+    /// -32603: the server failed.
+    InternalError,
+}
+
+impl ErrorCode {
+    pub fn code(self) -> i32 {
+        match self {
+            ErrorCode::ParseError => -32700,
+            ErrorCode::InvalidRequest => -32600,
+            ErrorCode::MethodNotFound => -32601,
+            ErrorCode::InvalidParams => -32602,
+            ErrorCode::InternalError => -32603,
+        }
+    }
+
+    fn digits(self) -> &'static str {
+        match self {
+            ErrorCode::ParseError => "-32700",
+            ErrorCode::InvalidRequest => "-32600",
+            ErrorCode::MethodNotFound => "-32601",
+            ErrorCode::InvalidParams => "-32602",
+            ErrorCode::InternalError => "-32603",
+        }
+    }
+}
+
+/// A request's id. MCP allows a string or an integer; any JSON number is kept as written.
+#[derive(Drop)]
+pub enum Id {
+    Number(Number),
+    String(String),
+}
+
+impl Clone for Id {
+    fn clone(&self) -> Id {
+        match self {
+            Id::Number(value) => Id::Number(value.clone()),
+            Id::String(value) => Id::String(value.clone()),
+        }
+    }
+}
+
+impl Id {
+    pub fn to_json(&self) -> Json {
+        match self {
+            Id::Number(value) => Json::Number(value.clone()),
+            Id::String(value) => Json::String(value.clone()),
+        }
+    }
+}
+
+/// A request: it has an id, and gets exactly one response.
+#[derive(Drop)]
+pub struct Request {
+    pub id: Id,
+    pub method: String,
+    /// An object or an array, if the request had `params`.
+    pub params: Option<Json>,
+}
+
+/// A notification: it has no id, and gets no response, not even an error.
+#[derive(Drop)]
+pub struct Notification {
+    pub method: String,
+    pub params: Option<Json>,
+}
+
+/// One JSON-RPC message.
+#[derive(Drop)]
+pub enum Message {
+    Request(Request),
+    Notification(Notification),
+    /// A response from the peer. This server sends no requests, so it has nothing to match.
+    Reply,
+}
+
+/// `{"jsonrpc":"2.0","id":ID,"result":RESULT}`.
+pub fn success(id: &Id, result: Json) -> Json {
+    let mut response = Object::new();
+    response.put_text("jsonrpc", "2.0");
+    response.put("id", id.to_json());
+    response.put("result", result);
+    response.build()
+}
+
+/// `{"jsonrpc":"2.0","id":ID or null,"error":{"code":..,"message":..,"data":..}}`.
+pub fn failure(id: Option<&Id>, code: ErrorCode, message: &str, data: Option<Json>) -> Json {
+    let mut error = Object::new();
+    error.put("code", number(code.digits()));
+    error.put_text("message", message);
+    match data {
+        Some(value) => error.put("data", value),
+        None => {}
+    }
+    let mut response = Object::new();
+    response.put_text("jsonrpc", "2.0");
+    match id {
+        Some(known) => response.put("id", known.to_json()),
+        None => response.put("id", Json::Null),
+    }
+    response.put("error", error.build());
+    response.build()
+}
+
+/// What the `id` member of a message holds.
+#[derive(Drop)]
+enum IdRead {
+    Absent,
+    Valid(Id),
+    /// `null`, or a value that is neither a string nor a number.
+    Invalid,
+}
+
+fn read_id(message: &Json) -> IdRead {
+    match message.get("id") {
+        None => IdRead::Absent,
+        Some(Json::Number(value)) => IdRead::Valid(Id::Number(value.clone())),
+        Some(Json::String(value)) => IdRead::Valid(Id::String(value.clone())),
+        Some(_) => IdRead::Invalid,
+    }
+}
+
+/// Reads one message, which is not a batch. An `Err` is the error response to send.
+///
+/// The checks, in order: an object; `"jsonrpc": "2.0"`; an `id` that, if present, is a
+/// string or a number; a string `method`, or else a `result` or `error` (a reply);
+/// `params` that, if present, is an object or an array. A message whose id could be read
+/// gets that id in its error, and otherwise `null`.
+pub fn interpret(message: &Json) -> Result<Message, Json> {
+    let Json::Object(_) = message else {
+        return Err(failure(None, ErrorCode::InvalidRequest, "Invalid Request: a message must be an object", None));
+    };
+    let id = read_id(message);
+    let version_ok = match message.get("jsonrpc") {
+        Some(Json::String(version)) => version.as_str() == "2.0",
+        _ => false,
+    };
+    if !version_ok {
+        return Err(refuse(id, "Invalid Request: \"jsonrpc\" must be \"2.0\""));
+    }
+    let method = match message.get("method") {
+        Some(Json::String(name)) => name.clone(),
+        Some(_) => return Err(refuse(id, "Invalid Request: \"method\" must be a string")),
+        None => {
+            let is_reply = message.get("result").is_some() || message.get("error").is_some();
+            if is_reply {
+                return Ok(Message::Reply);
+            }
+            return Err(refuse(id, "Invalid Request: no \"method\""));
+        }
+    };
+    let params = match message.get("params") {
+        None => None,
+        Some(Json::Object(members)) => Some(Json::Object(clone_members(members))),
+        Some(Json::Array(items)) => Some(Json::Array(items.clone())),
+        Some(_) => return Err(refuse(id, "Invalid Request: \"params\" must be an object or an array")),
+    };
+    match id {
+        IdRead::Absent => Ok(Message::Notification(Notification { method, params })),
+        IdRead::Valid(id) => Ok(Message::Request(Request { id, method, params })),
+        IdRead::Invalid => Err(failure(None, ErrorCode::InvalidRequest, "Invalid Request: \"id\" must be a string or a number", None)),
+    }
+}
+
+fn refuse(id: IdRead, message: &str) -> Json {
+    match id {
+        IdRead::Valid(known) => failure(Some(&known), ErrorCode::InvalidRequest, message, None),
+        IdRead::Absent => failure(None, ErrorCode::InvalidRequest, message, None),
+        IdRead::Invalid => failure(None, ErrorCode::InvalidRequest, message, None),
+    }
+}
+
+/// A copy of an object's members.
+pub fn clone_members(members: &Vec<(String, Json)>) -> Vec<(String, Json)> {
+    let mut copies: Vec<(String, Json)> = Vec::new();
+    'member: for (name, value) in members {
+        copies.push((name.clone(), value.clone()));
+    }
+    copies
+}
+
+/// A string that names a method, for error messages.
+pub fn quoted(name: &str) -> String {
+    let mut out = String::from("\"");
+    out.push_str(name);
+    out.push_str("\"");
+    out
+}

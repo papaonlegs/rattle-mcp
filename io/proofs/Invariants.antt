@@ -1,0 +1,12 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use ℕ
+from native.List use length
+from std.Path use ◌≡◌
+use Rattle.mcp_io.crate.given {𝓁} as given
+
+-- Comparing two header names: they stay the same length.
+abbrev pub same_name : given.same_name-given
+same_name = record {
+  loop-index = λ now. length now.left.now ≡ length now.right.now;
+}

@@ -1,0 +1,30 @@
+//! rattle-mcp core: the Model Context Protocol, server side, with no IO.
+//!
+//! JSON-RPC 2.0 framing ([`rpc`]), the lifecycle ([`lifecycle`]), tools and dispatch
+//! ([`server`]), a subset of JSON Schema ([`schema`]), newline framing for stdio
+//! ([`lines`]) and the Streamable HTTP rules without an HTTP server ([`http`]).
+//!
+//! Every function here is total: it returns, without panicking, for every input. The
+//! crate does no IO; running tools and moving bytes is the job of `mcp_io`.
+
+#![targets("x86_64-linux")]
+#![total]
+
+pub mod http;
+pub mod json;
+pub mod lifecycle;
+pub mod lines;
+pub mod rpc;
+pub mod schema;
+pub mod server;
+
+pub use coilson::{Json, Number, read, write};
+pub use http::{HttpResponse, HttpStart, http_finish, http_start};
+pub use lifecycle::{Gate, Method, Phase, gate};
+pub use lines::{Line, LineBuffer, MAX_LINE};
+pub use rpc::{ErrorCode, Id};
+pub use schema::{MAX_SCHEMA_DEPTH, SchemaProblem, Violation};
+pub use server::{
+    Annotations, ArgumentErrors, CallOutcome, Incoming, LATEST_PROTOCOL_VERSION, PROTOCOL_VERSIONS, RegisterError,
+    Server, ServerInfo, Session, Step, Tool, ToolCall, ToolResult, complete, finish, receive,
+};

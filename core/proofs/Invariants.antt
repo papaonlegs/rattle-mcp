@@ -1,0 +1,77 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use ⊤
+from Rattle.coilson.types use tree-Json as Json
+from Rattle.mcp_core.types use schema-Keyword as Keyword
+from RattleOwnership.References use RefValue
+from native.List use length
+from std.List use List
+use Rattle.mcp_core.crate.given {𝓁} as given
+
+-- Loops: each counter stays in range and a measure goes down.
+
+abbrev pub json-decimal : given.json-decimal-given
+json-decimal = record {
+  digits = λ now. ⊤;
+  digits-measure = λ now. now.rest;
+  reverse = λ now. now.left ≤ length now.backwards;
+  reverse-measure = λ now. now.left;
+}
+
+abbrev pub server-is_supported : given.server-is_supported-given
+server-is_supported = record {
+  version = λ now. now.index ≤ 4;
+  version-measure = λ now. 4 - now.index;
+}
+
+abbrev pub server-negotiate : given.server-negotiate-given
+server-negotiate = record {
+  version = λ now. now.index ≤ 4;
+  version-measure = λ now. 4 - now.index;
+}
+
+abbrev pub http-contains : given.http-contains-given
+http-contains = record {
+  scan = λ now. ⊤;
+  scan-measure = λ now. length now.rest;
+}
+
+-- Schemas are walked with fuel, which goes down by one per level. Each function's
+-- size is three times its fuel plus its place in the cycle (walk, keyword, list), so
+-- every call in the cycle is to a smaller size whatever loop it sits in.
+
+abbrev pub schema-check-size : RefValue Json → RefValue Json → RefValue (List ℕ) → ℕ → ℕ
+schema-check-size _ _ _ fuel = 3 * fuel + 2
+
+abbrev pub schema-check_keyword-size : Keyword → RefValue Json → RefValue Json → RefValue (List ℕ) → ℕ → ℕ
+schema-check_keyword-size _ _ _ _ fuel = 3 * fuel + 1
+
+abbrev pub schema-check_below-size : RefValue Json → RefValue Json → RefValue (List ℕ) → ℕ → ℕ
+schema-check_below-size _ _ _ fuel = 3 * fuel + 3
+
+abbrev pub schema-check_map-size : RefValue Json → RefValue Json → RefValue (List ℕ) → ℕ → ℕ
+schema-check_map-size _ _ _ fuel = 3 * fuel + 3
+
+abbrev pub schema-check_list-size : RefValue Json → RefValue Json → RefValue (List ℕ) → ℕ → ℕ
+schema-check_list-size _ _ _ fuel = 3 * fuel + 3
+
+abbrev pub schema-validate-size : RefValue Json → RefValue Json → RefValue Json → RefValue (List ℕ) → ℕ → ℕ
+schema-validate-size _ _ _ _ fuel = 3 * fuel + 2
+
+abbrev pub schema-apply-size :
+    Keyword → RefValue Json → RefValue Json → RefValue Json → RefValue Json → RefValue (List ℕ) → ℕ → ℕ
+schema-apply-size _ _ _ _ _ _ fuel = 3 * fuel + 1
+
+abbrev pub schema-apply_properties-size : RefValue Json → RefValue Json → RefValue Json → RefValue (List ℕ) → ℕ → ℕ
+schema-apply_properties-size _ _ _ _ fuel = 3 * fuel + 3
+
+abbrev pub schema-apply_additional-size :
+    RefValue Json → RefValue Json → RefValue Json → RefValue Json → RefValue (List ℕ) → ℕ → ℕ
+schema-apply_additional-size _ _ _ _ _ fuel = 3 * fuel + 3
+
+abbrev pub schema-apply_items-size : RefValue Json → RefValue Json → RefValue Json → RefValue (List ℕ) → ℕ → ℕ
+schema-apply_items-size _ _ _ _ fuel = 3 * fuel + 3
+
+abbrev pub schema-apply_any-size : RefValue Json → RefValue Json → RefValue Json → RefValue (List ℕ) → ℕ → ℕ
+schema-apply_any-size _ _ _ _ fuel = 3 * fuel + 3

@@ -1,0 +1,11 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "demo",
+    deps = [
+        "//core:mcp_core",
+        "//io:mcp_io",
+        "@coilson//coilson",
+        "@rattle//library/std",
+    ],
+)

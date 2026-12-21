@@ -1,0 +1,172 @@
+//! The Streamable HTTP transport, without an HTTP server.
+//!
+//! An HTTP library hands over the request's method, the headers that matter and the
+//! body; [`http_start`] answers at once (a status for a request MCP refuses) or gives
+//! the [`Incoming`] steps; once the shell has run any tool calls, [`http_finish`] gives
+//! the response. Sessions are the host's: it keeps a [`Session`] per `Mcp-Session-Id`
+//! (or one per request, for a stateless server) and passes it in.
+//!
+//! What this answers, after the 2025-11-25 transport section: POST only (GET and
+//! DELETE get 405, as this server opens no SSE stream and leaves session ends to the
+//! host); `Content-Type` must be `application/json` (else 415); `Accept` must allow
+//! `application/json` (else 406); an `MCP-Protocol-Version` header must name a version
+//! this server speaks (else 400). A body with requests gets 200 and
+//! `application/json`; a body of only notifications or responses gets 202 and no body;
+//! a body that is not JSON gets 400 with the -32700 error.
+
+use coilson::Json;
+
+use crate::json::same_bytes;
+use crate::rpc::{ErrorCode, failure};
+use crate::server::{Incoming, Server, Session, Step, is_supported, receive};
+
+/// What to send back.
+#[derive(Drop)]
+pub struct HttpResponse {
+    pub status: u16,
+    /// `Content-Type`, when there is a body.
+    pub content_type: Option<&'static str>,
+    /// `Allow`, on a 405.
+    pub allow: Option<&'static str>,
+    pub body: Vec<u8>,
+}
+
+/// The first half of an exchange.
+#[derive(Drop)]
+pub enum HttpStart {
+    /// Answer this, and stop.
+    Respond(HttpResponse),
+    /// Run these steps, then call [`http_finish`].
+    Process(Incoming),
+}
+
+fn plain(status: u16) -> HttpResponse {
+    HttpResponse { status, content_type: None, allow: None, body: Vec::new() }
+}
+
+fn with_error(status: u16, code: ErrorCode, message: &str) -> HttpResponse {
+    let body = coilson::write(&failure(None, code, message, None));
+    HttpResponse { status, content_type: Some("application/json"), allow: None, body }
+}
+
+/// ASCII lowercase.
+fn lower(bytes: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    'byte: for &byte in bytes {
+        if byte >= 65 && byte <= 90 {
+            out.push(byte + 32);
+        } else {
+            out.push(byte);
+        }
+    }
+    out
+}
+
+/// Whether `needle` occurs in `haystack`.
+pub fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    let mut rest = haystack;
+    'scan: loop {
+        if rest.len() < needle.len() {
+            return false;
+        }
+        let (head, _) = rest.split_at(needle.len());
+        if same_bytes(head, needle) {
+            return true;
+        }
+        if rest.is_empty() {
+            return false;
+        }
+        rest = rest.split_at(1).1;
+    }
+}
+
+/// Whether a media type, before any `;` parameters, is `application/json`.
+fn is_json_type(value: &str) -> bool {
+    let lowered = lower(value.as_bytes());
+    let mut kept: Vec<u8> = Vec::new();
+    'byte: for &byte in lowered.as_slice() {
+        if byte == 59 {
+            break;
+        }
+        if byte != 32 && byte != 9 {
+            kept.push(byte);
+        }
+    }
+    same_bytes(kept.as_slice(), b"application/json")
+}
+
+/// Whether an `Accept` value allows a JSON response. A missing header allows anything.
+fn accepts_json(accept: Option<&str>) -> bool {
+    match accept {
+        None => true,
+        Some(value) => {
+            let lowered = lower(value.as_bytes());
+            contains(lowered.as_slice(), b"application/json")
+                || contains(lowered.as_slice(), b"application/*")
+                || contains(lowered.as_slice(), b"*/*")
+        }
+    }
+}
+
+/// The first half of an HTTP exchange. `method` is the HTTP method; the three headers
+/// are as the request had them (case of the header names is the host's business).
+pub fn http_start(
+    server: &Server,
+    session: &mut Session,
+    method: &str,
+    content_type: Option<&str>,
+    accept: Option<&str>,
+    protocol_version: Option<&str>,
+    body: &[u8],
+) -> HttpStart {
+    if method != "POST" {
+        let mut response = plain(405);
+        response.allow = Some("POST");
+        return HttpStart::Respond(response);
+    }
+    let typed = match content_type {
+        Some(value) => is_json_type(value),
+        None => false,
+    };
+    if !typed {
+        return HttpStart::Respond(with_error(415, ErrorCode::InvalidRequest, "Content-Type must be application/json"));
+    }
+    if !accepts_json(accept) {
+        return HttpStart::Respond(with_error(406, ErrorCode::InvalidRequest, "Accept must allow application/json"));
+    }
+    if let Some(version) = protocol_version {
+        if !is_supported(version) {
+            return HttpStart::Respond(with_error(400, ErrorCode::InvalidRequest, "Unsupported MCP-Protocol-Version"));
+        }
+    }
+    let incoming = receive(server, session, body);
+    if is_parse_error(&incoming) {
+        return HttpStart::Respond(with_error(400, ErrorCode::ParseError, "Parse error"));
+    }
+    HttpStart::Process(incoming)
+}
+
+/// A single -32700 reply, which only a body that is not JSON gives.
+fn is_parse_error(incoming: &Incoming) -> bool {
+    if incoming.batch || incoming.steps.len() != 1 {
+        return false;
+    }
+    'step: for step in &incoming.steps {
+        if let Step::Reply(response) = step {
+            if let Some(error) = response.get("error") {
+                if let Some(Json::Number(code)) = error.get("code") {
+                    return code.as_str() == "-32700";
+                }
+            }
+        }
+    }
+    false
+}
+
+/// The second half: the response for the replies the steps gave.
+pub fn http_finish(responses: Vec<Json>, batch: bool) -> HttpResponse {
+    match crate::server::finish(responses, batch) {
+        None => plain(202),
+        Some(body) => HttpResponse { status: 200, content_type: Some("application/json"), allow: None, body },
+    }
+}

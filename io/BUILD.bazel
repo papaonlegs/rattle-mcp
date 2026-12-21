@@ -1,0 +1,12 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+package(default_visibility = ["//visibility:public"])
+
+rattle_library(
+    name = "mcp_io",
+    deps = [
+        "//core:mcp_core",
+        "@coilson//coilson",
+        "@rattle//library/std",
+    ],
+)

@@ -1,0 +1,178 @@
+//! rattle-mcp IO shell: runs tools and moves bytes. Not total.
+//!
+//! Everything that decides anything is in `mcp_core`, which is total and does no IO.
+//! This crate only reads standard input, writes standard output, and calls your
+//! [`Tools`]. It is plain Rattle, checked for memory safety, overflow and bounds like
+//! any Rattle crate, but it makes no promise to terminate: `serve_stdio` loops until
+//! its input ends, and a tool may do anything.
+
+#![targets("x86_64-linux")]
+
+use mcp_core::{
+    CallOutcome, HttpResponse, HttpStart, Incoming, Json, Line, LineBuffer, MAX_LINE, Server, Session, Step, complete,
+    finish, http_finish, http_start, receive,
+};
+use mcp_core::rpc::{ErrorCode, failure};
+
+/// What a tool sees of the request beyond its arguments: for HTTP, the headers the host
+/// chose to pass (for example the caller's identity after authentication); for stdio,
+/// nothing.
+#[derive(Drop)]
+pub struct CallContext {
+    pub headers: Vec<(String, String)>,
+}
+
+fn lower_byte(byte: u8) -> u8 {
+    if byte >= 65 && byte <= 90 { byte + 32 } else { byte }
+}
+
+fn same_name(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut index: usize = 0;
+    while index < left.len() {
+        if lower_byte(left[index]) != lower_byte(right[index]) {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+impl CallContext {
+    pub fn empty() -> CallContext {
+        CallContext { headers: Vec::new() }
+    }
+
+    pub fn with_header(mut self, name: &str, value: &str) -> CallContext {
+        self.headers.push((String::from(name), String::from(value)));
+        self
+    }
+
+    /// The last header of this name, ignoring ASCII case.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        let mut found: Option<&str> = None;
+        for (key, value) in &self.headers {
+            if same_name(key.as_bytes(), name.as_bytes()) {
+                found = Some(value.as_str());
+            }
+        }
+        found
+    }
+}
+
+/// Your tools. `call` gets only calls to tools the server registered, with arguments
+/// that met the tool's input schema.
+pub trait Tools {
+    #[unconfined]
+    fn call(&mut self, name: &str, arguments: &Json, context: &CallContext) -> CallOutcome;
+}
+
+/// Runs the tool calls among the steps, in order, and gives every response.
+#[unconfined]
+pub fn run<T: Tools>(incoming: Incoming, tools: &mut T, context: &CallContext) -> (Vec<Json>, bool) {
+    let Incoming { steps, batch } = incoming;
+    let mut responses: Vec<Json> = Vec::new();
+    for step in steps {
+        match step {
+            Step::Reply(response) => responses.push(response),
+            Step::Call(call) => {
+                let outcome = tools.call(call.name.as_str(), &call.arguments, context);
+                responses.push(complete(call, outcome));
+            }
+        }
+    }
+    (responses, batch)
+}
+
+/// One transport message in, the text to send back (if any) out.
+#[unconfined]
+pub fn handle_message<T: Tools>(
+    server: &Server,
+    session: &mut Session,
+    tools: &mut T,
+    context: &CallContext,
+    message: &[u8],
+) -> Option<Vec<u8>> {
+    let incoming = receive(server, session, message);
+    let (responses, batch) = run(incoming, tools, context);
+    finish(responses, batch)
+}
+
+/// One HTTP exchange: hand in what the HTTP server received, send back what this gives.
+/// See `mcp_core::http` for the rules.
+#[unconfined]
+pub fn handle_http<T: Tools>(
+    server: &Server,
+    session: &mut Session,
+    tools: &mut T,
+    context: &CallContext,
+    method: &str,
+    content_type: Option<&str>,
+    accept: Option<&str>,
+    protocol_version: Option<&str>,
+    body: &[u8],
+) -> HttpResponse {
+    match http_start(server, session, method, content_type, accept, protocol_version, body) {
+        HttpStart::Respond(response) => response,
+        HttpStart::Process(incoming) => {
+            let (responses, batch) = run(incoming, tools, context);
+            http_finish(responses, batch)
+        }
+    }
+}
+
+const INPUT: u32 = 0;
+const OUTPUT: u32 = 1;
+
+#[unconfined]
+fn send(text: Vec<u8>) -> bool {
+    let mut line = text;
+    line.push(10);
+    std::io::write_all(OUTPUT, line.as_slice()).is_ok()
+}
+
+#[unconfined]
+fn on_line<T: Tools>(server: &Server, session: &mut Session, tools: &mut T, context: &CallContext, line: Line) -> bool {
+    let reply = match line {
+        Line::Message(bytes) => handle_message(server, session, tools, context, bytes.as_slice()),
+        Line::TooLong => {
+            let refusal = failure(None, ErrorCode::InvalidRequest, "Invalid Request: message too large", None);
+            Some(mcp_core::write(&refusal))
+        }
+    };
+    match reply {
+        Some(text) => send(text),
+        None => true,
+    }
+}
+
+/// The stdio transport: newline-delimited JSON-RPC on standard input and output, one
+/// session, until the input ends. Nothing but MCP messages goes to standard output.
+#[unconfined]
+pub fn serve_stdio<T: Tools>(server: &Server, tools: &mut T) -> bool {
+    let mut session = Session::new();
+    let context = CallContext::empty();
+    let mut lines = LineBuffer::new(MAX_LINE);
+    let mut buffer = [0; 65536];
+    loop {
+        let count = match std::io::read(INPUT, &mut buffer) {
+            Ok(count) => count,
+            Err(_) => return false,
+        };
+        if count == 0 {
+            break;
+        }
+        let (chunk, _) = buffer.split_at(count);
+        for line in lines.push(chunk) {
+            if !on_line(server, &mut session, tools, &context, line) {
+                return false;
+            }
+        }
+    }
+    match lines.end() {
+        Some(line) => on_line(server, &mut session, tools, &context, line),
+        None => true,
+    }
+}

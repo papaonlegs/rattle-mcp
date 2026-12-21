@@ -1,0 +1,19 @@
+mcp 2.3.0 connected: rattle-mcp-demo 0.1.0 protocol 2025-11-25
+ok   negotiated protocol 2025-11-25 via initialize
+tools: ['echo', 'add', 'list_rounds', 'post_decision', 'whoami']
+ok   tools/list returns the 5 tools in order
+ok   title and annotations come through
+echo -> 'héllo 世界 🦀\nsecond line' isError False
+ok   echo round-trips unicode and a newline
+add -> 42
+ok   add 40 + 2 = 42
+add (bad) -> Input validation error: arguments/a must be of type integer isError True
+ok   a string for an integer is refused with isError
+post_decision -> Decision recorded for round 7 with 1 action(s): Ship it.
+ok   nested $ref items validate and reach the tool
+list_rounds -> No open rounds (limit 10).
+ok   defaults are the tool's business; empty arguments pass
+no_such_tool -> -32602 Unknown tool: no_such_tool
+ok   an unknown tool is -32602
+ok   ping
+PASS

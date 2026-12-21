@@ -1,0 +1,614 @@
+//! A documented subset of JSON Schema (2020-12): checked when a tool is registered, and
+//! enforced on every `tools/call` before the tool runs.
+//!
+//! Enforced keywords: `type` (a name or a list of names: `null`, `boolean`, `object`,
+//! `array`, `number`, `integer`, `string`), `enum`, `const`, `properties`, `required`,
+//! `additionalProperties` (`true`, `false` or a schema), `items` (one schema), `anyOf`,
+//! `minLength`, `maxLength` (in Unicode code points), `minimum`, `maximum`, `minItems`,
+//! `maxItems`, and `$ref` to `#/$defs/NAME` with `$defs` at the root. `true` and `false`
+//! are schemas too.
+//!
+//! Annotations, which never reject a value: `title`, `description`, `default`,
+//! `examples`, `$schema`, `$comment`, `$id`, `format`, `deprecated`, `readOnly`,
+//! `writeOnly`.
+//!
+//! Any other keyword makes registration fail, so no keyword is silently not enforced.
+//!
+//! Every recursion takes `fuel`, which starts at [`MAX_SCHEMA_DEPTH`] and goes down by
+//! one per level of schema (a `$ref` is a level), so a `$ref` cycle ends in a violation
+//! rather than a loop. That number is the termination measure in `proofs/Invariants.antt`.
+
+use coilson::{Json, Number};
+
+use crate::json::{as_text, decimal};
+
+/// How many levels of schema, `$ref`s included, a check or a validation follows.
+pub const MAX_SCHEMA_DEPTH: u32 = 32;
+
+/// Why a schema was refused at registration. `path` is a JSON Pointer into the schema.
+#[derive(Drop)]
+pub struct SchemaProblem {
+    pub path: String,
+    pub message: String,
+}
+
+/// Why arguments were refused. `path` is a JSON Pointer into the arguments ("" for the
+/// whole object).
+#[derive(Drop)]
+pub struct Violation {
+    pub path: String,
+    pub message: String,
+}
+
+#[derive(Clone, Copy, Drop, PartialEq)]
+enum Keyword {
+    Type,
+    Enum,
+    Const,
+    Properties,
+    Required,
+    AdditionalProperties,
+    Items,
+    AnyOf,
+    MinLength,
+    MaxLength,
+    Minimum,
+    Maximum,
+    MinItems,
+    MaxItems,
+    Ref,
+    Defs,
+    Annotation,
+    Unsupported,
+}
+
+fn keyword(name: &str) -> Keyword {
+    if name == "type" {
+        Keyword::Type
+    } else if name == "enum" {
+        Keyword::Enum
+    } else if name == "const" {
+        Keyword::Const
+    } else if name == "properties" {
+        Keyword::Properties
+    } else if name == "required" {
+        Keyword::Required
+    } else if name == "additionalProperties" {
+        Keyword::AdditionalProperties
+    } else if name == "items" {
+        Keyword::Items
+    } else if name == "anyOf" {
+        Keyword::AnyOf
+    } else if name == "minLength" {
+        Keyword::MinLength
+    } else if name == "maxLength" {
+        Keyword::MaxLength
+    } else if name == "minimum" {
+        Keyword::Minimum
+    } else if name == "maximum" {
+        Keyword::Maximum
+    } else if name == "minItems" {
+        Keyword::MinItems
+    } else if name == "maxItems" {
+        Keyword::MaxItems
+    } else if name == "$ref" {
+        Keyword::Ref
+    } else if name == "$defs" {
+        Keyword::Defs
+    } else if name == "title" || name == "description" || name == "default" || name == "examples" {
+        Keyword::Annotation
+    } else if name == "$schema" || name == "$comment" || name == "$id" || name == "format" {
+        Keyword::Annotation
+    } else if name == "deprecated" || name == "readOnly" || name == "writeOnly" {
+        Keyword::Annotation
+    } else {
+        Keyword::Unsupported
+    }
+}
+
+/// `path` + "/" + `step`, with `~` and `/` escaped as JSON Pointer says.
+pub fn child(path: &str, step: &str) -> String {
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(path.as_bytes());
+    out.push(47);
+    'byte: for &byte in step.as_bytes() {
+        if byte == 126 {
+            out.push(126);
+            out.push(48);
+        } else if byte == 47 {
+            out.push(126);
+            out.push(49);
+        } else {
+            out.push(byte);
+        }
+    }
+    match String::from_utf8(out) {
+        Ok(joined) => joined,
+        Err(_) => String::from(path),
+    }
+}
+
+fn child_index(path: &str, index: usize) -> String {
+    let digits = decimal(index as u64);
+    let mut out = String::from(path);
+    out.push_str("/");
+    out.push_str(digits.as_str());
+    out
+}
+
+fn problem(path: &str, message: &str) -> SchemaProblem {
+    SchemaProblem { path: String::from(path), message: String::from(message) }
+}
+
+fn violation(path: &str, message: &str) -> Violation {
+    Violation { path: String::from(path), message: String::from(message) }
+}
+
+fn is_type_name(name: &str) -> bool {
+    name == "null" || name == "boolean" || name == "object" || name == "array" || name == "number"
+        || name == "integer" || name == "string"
+}
+
+/// A count or a length: a JSON number that is a non-negative integer.
+fn count_of(value: &Json) -> Option<u64> {
+    match value {
+        Json::Number(number) => number.as_u64(),
+        _ => None,
+    }
+}
+
+/// Checks a tool's input schema: an object schema whose root says `"type": "object"`,
+/// written only with the keywords above.
+pub fn check_input_schema(schema: &Json) -> Result<(), SchemaProblem> {
+    let Json::Object(_) = schema else {
+        return Err(problem("", "an input schema must be a JSON object"));
+    };
+    let is_object = match schema.get("type") {
+        Some(Json::String(name)) => name.as_str() == "object",
+        _ => false,
+    };
+    if !is_object {
+        return Err(problem("/type", "an input schema must say \"type\": \"object\""));
+    }
+    check(schema, schema, "", MAX_SCHEMA_DEPTH)
+}
+
+/// Checks one schema and those inside it.
+pub fn check(schema: &Json, root: &Json, path: &str, fuel: u32) -> Result<(), SchemaProblem> {
+    if fuel == 0 {
+        return Err(problem(path, "the schema nests too deeply"));
+    }
+    let members = match schema {
+        Json::Bool(_) => return Ok(()),
+        Json::Object(members) => members,
+        _ => return Err(problem(path, "a schema must be an object, true or false")),
+    };
+    'member: for (name, value) in members {
+        let here = child(path, name.as_str());
+        let checked = check_keyword(keyword(name.as_str()), value, root, here.as_str(), fuel);
+        if let Err(found) = checked {
+            return Err(found);
+        }
+    }
+    Ok(())
+}
+
+fn check_keyword(word: Keyword, value: &Json, root: &Json, path: &str, fuel: u32) -> Result<(), SchemaProblem> {
+    if fuel == 0 {
+        return Err(problem(path, "the schema nests too deeply"));
+    }
+    match word {
+        Keyword::Type => check_type(value, path),
+        Keyword::Enum => match value {
+            Json::Array(_) => Ok(()),
+            _ => Err(problem(path, "\"enum\" must be an array")),
+        },
+        Keyword::Const => Ok(()),
+        Keyword::Properties | Keyword::Defs => check_map(value, root, path, fuel - 1),
+        Keyword::Required => check_names(value, path),
+        Keyword::AdditionalProperties | Keyword::Items => check_below(value, root, path, fuel - 1),
+        Keyword::AnyOf => check_list(value, root, path, fuel - 1),
+        Keyword::MinLength | Keyword::MaxLength | Keyword::MinItems | Keyword::MaxItems => match count_of(value) {
+            Some(_) => Ok(()),
+            None => Err(problem(path, "must be a non-negative integer")),
+        },
+        Keyword::Minimum | Keyword::Maximum => match value {
+            Json::Number(_) => Ok(()),
+            _ => Err(problem(path, "must be a number")),
+        },
+        Keyword::Ref => match resolve(value, root) {
+            Some(_) => Ok(()),
+            None => Err(problem(path, "\"$ref\" must name an entry of the root's \"$defs\", as \"#/$defs/NAME\"")),
+        },
+        Keyword::Annotation => Ok(()),
+        Keyword::Unsupported => Err(problem(path, "this keyword is not in the supported subset of JSON Schema")),
+    }
+}
+
+fn check_type(value: &Json, path: &str) -> Result<(), SchemaProblem> {
+    match value {
+        Json::String(name) => {
+            if is_type_name(name.as_str()) {
+                Ok(())
+            } else {
+                Err(problem(path, "unknown type name"))
+            }
+        }
+        Json::Array(names) => {
+            if names.is_empty() {
+                return Err(problem(path, "\"type\" must not be an empty array"));
+            }
+            'name: for name in names {
+                let known = match name {
+                    Json::String(name) => is_type_name(name.as_str()),
+                    _ => false,
+                };
+                if !known {
+                    return Err(problem(path, "unknown type name"));
+                }
+            }
+            Ok(())
+        }
+        _ => Err(problem(path, "\"type\" must be a string or an array of strings")),
+    }
+}
+
+fn check_names(value: &Json, path: &str) -> Result<(), SchemaProblem> {
+    let Json::Array(names) = value else {
+        return Err(problem(path, "\"required\" must be an array of strings"));
+    };
+    'name: for name in names {
+        let Json::String(_) = name else {
+            return Err(problem(path, "\"required\" must be an array of strings"));
+        };
+    }
+    Ok(())
+}
+
+/// A schema one level down: `fuel` is already one less.
+fn check_below(value: &Json, root: &Json, path: &str, fuel: u32) -> Result<(), SchemaProblem> {
+    check(value, root, path, fuel)
+}
+
+/// An object whose members are schemas, one level down: `fuel` is already one less.
+fn check_map(value: &Json, root: &Json, path: &str, fuel: u32) -> Result<(), SchemaProblem> {
+    let Json::Object(members) = value else {
+        return Err(problem(path, "must be an object of schemas"));
+    };
+    'member: for (name, schema) in members {
+        let here = child(path, name.as_str());
+        let checked = check(schema, root, here.as_str(), fuel);
+        if let Err(found) = checked {
+            return Err(found);
+        }
+    }
+    Ok(())
+}
+
+/// A non-empty array of schemas, one level down: `fuel` is already one less.
+fn check_list(value: &Json, root: &Json, path: &str, fuel: u32) -> Result<(), SchemaProblem> {
+    let Json::Array(schemas) = value else {
+        return Err(problem(path, "must be a non-empty array of schemas"));
+    };
+    if schemas.is_empty() {
+        return Err(problem(path, "must be a non-empty array of schemas"));
+    }
+    let mut index: usize = 0;
+    'schema: for schema in schemas {
+        let here = child_index(path, index);
+        let checked = check(schema, root, here.as_str(), fuel);
+        if let Err(found) = checked {
+            return Err(found);
+        }
+        index = index.saturating_add(1);
+    }
+    Ok(())
+}
+
+/// The schema that `#/$defs/NAME` names, if `value` is such a reference.
+pub fn resolve<'a>(value: &Json, root: &'a Json) -> Option<&'a Json> {
+    let reference = as_text(value)?;
+    let bytes = reference.as_bytes();
+    let prefix: &[u8] = b"#/$defs/";
+    if bytes.len() < prefix.len() {
+        return None;
+    }
+    let (head, tail) = bytes.split_at(prefix.len());
+    if head != prefix {
+        return None;
+    }
+    let name = match core::str::from_utf8(tail) {
+        Ok(name) => name,
+        Err(_) => return None,
+    };
+    let defs = root.get("$defs")?;
+    defs.get(name)
+}
+
+/// Checks `value` against `schema`. The schema has passed [`check`].
+pub fn validate(schema: &Json, root: &Json, value: &Json, path: &str, fuel: u32) -> Result<(), Violation> {
+    if fuel == 0 {
+        return Err(violation(path, "the schema nests too deeply to check this value"));
+    }
+    let members = match schema {
+        Json::Bool(true) => return Ok(()),
+        Json::Bool(false) => return Err(violation(path, "no value is allowed here")),
+        Json::Object(members) => members,
+        _ => return Ok(()),
+    };
+    'member: for (name, rule) in members {
+        let checked = apply(keyword(name.as_str()), rule, schema, root, value, path, fuel);
+        if let Err(found) = checked {
+            return Err(found);
+        }
+    }
+    Ok(())
+}
+
+/// One keyword of `schema`, whose value is `rule`.
+fn apply(word: Keyword, rule: &Json, schema: &Json, root: &Json, value: &Json, path: &str, fuel: u32) -> Result<(), Violation> {
+    if fuel == 0 {
+        return Err(violation(path, "the schema nests too deeply to check this value"));
+    }
+    match word {
+        Keyword::Type => {
+            if has_type(rule, value) {
+                Ok(())
+            } else {
+                Err(type_violation(rule, path))
+            }
+        }
+        Keyword::Enum => {
+            let Json::Array(choices) = rule else {
+                return Ok(());
+            };
+            'choice: for choice in choices {
+                if *choice == *value {
+                    return Ok(());
+                }
+            }
+            Err(violation(path, "must be one of the values the schema lists in \"enum\""))
+        }
+        Keyword::Const => {
+            if *rule == *value {
+                Ok(())
+            } else {
+                Err(violation(path, "must equal the schema's \"const\""))
+            }
+        }
+        Keyword::Properties => apply_properties(rule, root, value, path, fuel - 1),
+        Keyword::Required => apply_required(rule, value, path),
+        Keyword::AdditionalProperties => apply_additional(rule, schema, root, value, path, fuel - 1),
+        Keyword::Items => apply_items(rule, root, value, path, fuel - 1),
+        Keyword::AnyOf => apply_any(rule, root, value, path, fuel - 1),
+        Keyword::MinLength => match (count_of(rule), value) {
+            (Some(least), Json::String(string)) => {
+                if code_points(string.as_bytes()) < least {
+                    Err(violation(path, "is shorter than \"minLength\""))
+                } else {
+                    Ok(())
+                }
+            }
+            _ => Ok(()),
+        },
+        Keyword::MaxLength => match (count_of(rule), value) {
+            (Some(most), Json::String(string)) => {
+                if code_points(string.as_bytes()) > most {
+                    Err(violation(path, "is longer than \"maxLength\""))
+                } else {
+                    Ok(())
+                }
+            }
+            _ => Ok(()),
+        },
+        Keyword::MinItems => match (count_of(rule), value) {
+            (Some(least), Json::Array(items)) => {
+                if (items.len() as u64) < least {
+                    Err(violation(path, "has fewer items than \"minItems\""))
+                } else {
+                    Ok(())
+                }
+            }
+            _ => Ok(()),
+        },
+        Keyword::MaxItems => match (count_of(rule), value) {
+            (Some(most), Json::Array(items)) => {
+                if (items.len() as u64) > most {
+                    Err(violation(path, "has more items than \"maxItems\""))
+                } else {
+                    Ok(())
+                }
+            }
+            _ => Ok(()),
+        },
+        Keyword::Minimum => match (rule, value) {
+            (Json::Number(bound), Json::Number(number)) => {
+                if below(number, bound) {
+                    Err(violation(path, "is less than \"minimum\""))
+                } else {
+                    Ok(())
+                }
+            }
+            _ => Ok(()),
+        },
+        Keyword::Maximum => match (rule, value) {
+            (Json::Number(bound), Json::Number(number)) => {
+                if below(bound, number) {
+                    Err(violation(path, "is greater than \"maximum\""))
+                } else {
+                    Ok(())
+                }
+            }
+            _ => Ok(()),
+        },
+        Keyword::Ref => match resolve(rule, root) {
+            Some(target) => validate(target, root, value, path, fuel - 1),
+            None => Err(violation(path, "the schema's \"$ref\" names nothing")),
+        },
+        Keyword::Defs | Keyword::Annotation | Keyword::Unsupported => Ok(()),
+    }
+}
+
+fn apply_properties(rule: &Json, root: &Json, value: &Json, path: &str, fuel: u32) -> Result<(), Violation> {
+    let (Json::Object(properties), Json::Object(_)) = (rule, value) else {
+        return Ok(());
+    };
+    'property: for (name, schema) in properties {
+        if let Some(member) = value.get(name.as_str()) {
+            let here = child(path, name.as_str());
+            let checked = validate(schema, root, member, here.as_str(), fuel);
+            if let Err(found) = checked {
+                return Err(found);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn apply_required(rule: &Json, value: &Json, path: &str) -> Result<(), Violation> {
+    let (Json::Array(names), Json::Object(_)) = (rule, value) else {
+        return Ok(());
+    };
+    'name: for name in names {
+        if let Json::String(name) = name {
+            if value.get(name.as_str()).is_none() {
+                let mut message = String::from("is missing the required property \"");
+                message.push_str(name.as_str());
+                message.push_str("\"");
+                return Err(Violation { path: String::from(path), message });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn apply_additional(rule: &Json, schema: &Json, root: &Json, value: &Json, path: &str, fuel: u32) -> Result<(), Violation> {
+    let Json::Object(members) = value else {
+        return Ok(());
+    };
+    let declared = schema.get("properties");
+    'member: for (name, member) in members {
+        let is_declared = match declared {
+            Some(properties) => properties.get(name.as_str()).is_some(),
+            None => false,
+        };
+        if !is_declared {
+            let here = child(path, name.as_str());
+            let checked = match rule {
+                Json::Bool(false) => Err(violation(here.as_str(), "is not a property this tool accepts")),
+                _ => validate(rule, root, member, here.as_str(), fuel),
+            };
+            if let Err(found) = checked {
+                return Err(found);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn apply_items(rule: &Json, root: &Json, value: &Json, path: &str, fuel: u32) -> Result<(), Violation> {
+    let Json::Array(items) = value else {
+        return Ok(());
+    };
+    let mut index: usize = 0;
+    'item: for item in items {
+        let here = child_index(path, index);
+        let checked = validate(rule, root, item, here.as_str(), fuel);
+        if let Err(found) = checked {
+            return Err(found);
+        }
+        index = index.saturating_add(1);
+    }
+    Ok(())
+}
+
+fn apply_any(rule: &Json, root: &Json, value: &Json, path: &str, fuel: u32) -> Result<(), Violation> {
+    let Json::Array(choices) = rule else {
+        return Ok(());
+    };
+    'choice: for choice in choices {
+        if validate(choice, root, value, path, fuel).is_ok() {
+            return Ok(());
+        }
+    }
+    Err(violation(path, "matches none of the schemas in \"anyOf\""))
+}
+
+/// Whether `value` has one of the types `rule` names.
+fn has_type(rule: &Json, value: &Json) -> bool {
+    match rule {
+        Json::String(name) => is_of(name.as_str(), value),
+        Json::Array(names) => {
+            'name: for name in names {
+                if let Json::String(name) = name {
+                    if is_of(name.as_str(), value) {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        _ => true,
+    }
+}
+
+fn is_of(name: &str, value: &Json) -> bool {
+    match value {
+        Json::Null => name == "null",
+        Json::Bool(_) => name == "boolean",
+        Json::Number(number) => name == "number" || (name == "integer" && is_integer(number)),
+        Json::String(_) => name == "string",
+        Json::Array(_) => name == "array",
+        Json::Object(_) => name == "object",
+    }
+}
+
+/// An integer that fits in 64 bits, signed or unsigned.
+fn is_integer(number: &Number) -> bool {
+    number.as_i64().is_some() || number.as_u64().is_some()
+}
+
+fn type_violation(rule: &Json, path: &str) -> Violation {
+    let mut message = String::from("must be of type ");
+    match rule {
+        Json::String(name) => message.push_str(name.as_str()),
+        Json::Array(names) => {
+            let mut first = true;
+            'name: for name in names {
+                if let Json::String(name) = name {
+                    if !first {
+                        message.push_str(" or ");
+                    }
+                    first = false;
+                    message.push_str(name.as_str());
+                }
+            }
+        }
+        _ => {}
+    }
+    Violation { path: String::from(path), message }
+}
+
+/// The number of code points in UTF-8 text: the bytes that do not continue a character.
+pub fn code_points(bytes: &[u8]) -> u64 {
+    let mut count: u64 = 0;
+    'byte: for &byte in bytes {
+        if byte & 192 != 128 {
+            count = count.saturating_add(1);
+        }
+    }
+    count
+}
+
+/// Whether `left < right`, as integers when both are 64-bit integers, and otherwise as
+/// the nearest doubles.
+fn below(left: &Number, right: &Number) -> bool {
+    match (left.as_i64(), right.as_i64()) {
+        (Some(a), Some(b)) => return a < b,
+        _ => {}
+    }
+    match (left.as_f64(), right.as_f64()) {
+        (Some(a), Some(b)) => a < b,
+        _ => false,
+    }
+}

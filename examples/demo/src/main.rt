@@ -1,0 +1,154 @@
+//! A stdio MCP server with a few tools, in plain Rattle. The schemas have the shapes a
+//! Python MCP server generates from type hints: enums with defaults, optional values
+//! (`anyOf` with `null`), and nested models through `$defs` and `$ref`.
+
+#![targets("x86_64-linux")]
+
+use mcp_core::json::decimal;
+use mcp_core::{Annotations, CallOutcome, Json, Server, ServerInfo, Tool, ToolResult};
+use mcp_io::{CallContext, Tools, serve_stdio};
+
+const ECHO: &str = r#"{"type":"object","properties":{"text":{"type":"string","description":"What to say back"}},"required":["text"],"additionalProperties":false}"#;
+
+const ADD: &str = r#"{"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"integer"}},"required":["a","b"],"additionalProperties":false}"#;
+
+const LIST_ROUNDS: &str = r#"{"type":"object","properties":{"status":{"enum":["open","closed","all"],"type":"string","default":"open","title":"Status"},"limit":{"type":"integer","default":10,"minimum":1,"maximum":100,"title":"Limit"}},"additionalProperties":false}"#;
+
+const POST_DECISION: &str = r##"{"$defs":{"ProposedAction":{"type":"object","title":"ProposedAction","properties":{"owner":{"type":"string","description":"Who should do it"},"description":{"type":"string","minLength":1}},"required":["owner","description"]}},"type":"object","properties":{"round_id":{"type":"integer","title":"Round Id"},"recommendation":{"type":"string","minLength":1,"title":"Recommendation"},"actions":{"anyOf":[{"type":"array","items":{"$ref":"#/$defs/ProposedAction"},"maxItems":6},{"type":"null"}],"default":null}},"required":["round_id","recommendation"]}"##;
+
+const WHOAMI: &str = r#"{"type":"object","additionalProperties":false}"#;
+
+#[derive(Drop)]
+struct Demo {
+    calls: u64,
+}
+
+fn signed(value: i64) -> String {
+    if value >= 0 {
+        return decimal(value as u64);
+    }
+    let magnitude = (-(value + 1)) as u64;
+    let mut out = String::from("-");
+    out.push_str(decimal(magnitude + 1).as_str());
+    out
+}
+
+fn text_of<'a>(arguments: &'a Json, name: &str) -> &'a str {
+    match arguments.get(name) {
+        Some(Json::String(value)) => value.as_str(),
+        _ => "",
+    }
+}
+
+fn integer_of(arguments: &Json, name: &str) -> Option<i64> {
+    match arguments.get(name) {
+        Some(Json::Number(value)) => value.as_i64(),
+        _ => None,
+    }
+}
+
+impl Tools for Demo {
+    #[unconfined]
+    fn call(&mut self, name: &str, arguments: &Json, context: &CallContext) -> CallOutcome {
+        self.calls = self.calls.saturating_add(1);
+        if name == "echo" {
+            return CallOutcome::Done(ToolResult::text(text_of(arguments, "text")));
+        }
+        if name == "add" {
+            let (Some(a), Some(b)) = (integer_of(arguments, "a"), integer_of(arguments, "b")) else {
+                return CallOutcome::Done(ToolResult::error("a and b must be 64-bit integers"));
+            };
+            return match a.checked_add(b) {
+                Some(sum) => CallOutcome::Done(ToolResult::text(signed(sum).as_str())),
+                None => CallOutcome::Done(ToolResult::error("the sum overflows a 64-bit integer")),
+            };
+        }
+        if name == "list_rounds" {
+            let status = match arguments.get("status") {
+                Some(Json::String(value)) => value.as_str(),
+                _ => "open",
+            };
+            let limit = integer_of(arguments, "limit").unwrap_or(10);
+            let mut out = String::from("No ");
+            out.push_str(status);
+            out.push_str(" rounds (limit ");
+            out.push_str(signed(limit).as_str());
+            out.push_str(").");
+            return CallOutcome::Done(ToolResult::text(out.as_str()));
+        }
+        if name == "post_decision" {
+            let count = match arguments.get("actions") {
+                Some(Json::Array(actions)) => actions.len() as u64,
+                _ => 0,
+            };
+            let mut out = String::from("Decision recorded for round ");
+            out.push_str(signed(integer_of(arguments, "round_id").unwrap_or(0)).as_str());
+            out.push_str(" with ");
+            out.push_str(decimal(count).as_str());
+            out.push_str(" action(s): ");
+            out.push_str(text_of(arguments, "recommendation"));
+            return CallOutcome::Done(ToolResult::text(out.as_str()));
+        }
+        if name == "whoami" {
+            let who = match context.header("x-council-agent") {
+                Some(agent) => agent,
+                None => "an agent on stdio",
+            };
+            let mut out = String::from("You are ");
+            out.push_str(who);
+            out.push_str("; this server has handled ");
+            out.push_str(decimal(self.calls).as_str());
+            out.push_str(" tool call(s).");
+            return CallOutcome::Done(ToolResult::text(out.as_str()));
+        }
+        CallOutcome::Failed(String::from("no such tool"))
+    }
+}
+
+fn add_tool(server: &mut Server, made: Result<Tool, mcp_core::RegisterError>) -> bool {
+    match made {
+        Ok(tool) => server.add_tool(tool).is_ok(),
+        Err(_) => false,
+    }
+}
+
+fn read_only() -> Annotations {
+    Annotations { read_only: Some(true), destructive: Some(false), idempotent: Some(true), open_world: Some(false) }
+}
+
+fn writes() -> Annotations {
+    Annotations { read_only: Some(false), destructive: Some(false), idempotent: Some(false), open_world: Some(false) }
+}
+
+fn build() -> Option<Server> {
+    let mut info = ServerInfo::new("rattle-mcp-demo", "0.1.0");
+    info.title = Some(String::from("rattle-mcp demo"));
+    info.instructions = Some(String::from("Demo tools. Arguments are checked against each tool's schema."));
+    let mut server = Server::new(info);
+    let mut ok = true;
+    ok = ok && add_tool(&mut server, Tool::from_schema_text("echo", "Say the text back.", ECHO).map(|t| t.with_annotations(read_only())));
+    ok = ok && add_tool(&mut server, Tool::from_schema_text("add", "Add two integers.", ADD).map(|t| t.with_annotations(read_only())));
+    ok = ok
+        && add_tool(
+            &mut server,
+            Tool::from_schema_text("list_rounds", "List rounds: open ones (default), closed ones, or all.", LIST_ROUNDS)
+                .map(|t| t.with_annotations(read_only())),
+        );
+    ok = ok
+        && add_tool(
+            &mut server,
+            Tool::from_schema_text("post_decision", "Post a recommendation with up to 6 actions.", POST_DECISION)
+                .map(|t| t.with_title("Post decision").with_annotations(writes())),
+        );
+    ok = ok && add_tool(&mut server, Tool::from_schema_text("whoami", "Who you are.", WHOAMI).map(|t| t.with_annotations(read_only())));
+    if ok { Some(server) } else { None }
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let Some(server) = build() else {
+        return 2;
+    };
+    let mut demo = Demo { calls: 0 };
+    if serve_stdio(&server, &mut demo) { 0 } else { 1 }
+}
