@@ -4,6 +4,11 @@
 //! [`Step`]s. A step is a finished response, or a [`ToolCall`] whose arguments have
 //! passed the tool's schema; the IO shell runs the tool and hands the outcome to
 //! [`complete`]. [`finish`] joins the responses into the text to send, if any.
+//!
+//! MCP's own objects (a tool, its annotations, a content block, a call result, the
+//! `initialize` result) are written with their members in alphabetical order, as the
+//! reference Python SDK writes them, so the two can be compared byte for byte. Values the
+//! host supplies (schemas, structured content, error data) keep the order they were given.
 
 use coilson::{Json, read, write};
 
@@ -53,11 +58,20 @@ pub struct ServerInfo {
     pub title: Option<String>,
     /// Instructions for the model, sent once in the `initialize` result.
     pub instructions: Option<String>,
+    /// The `capabilities` object of the `initialize` result. `None` sends
+    /// `{"tools":{"listChanged":false}}`.
+    pub capabilities: Option<Json>,
 }
 
 impl ServerInfo {
     pub fn new(name: &str, version: &str) -> ServerInfo {
-        ServerInfo { name: String::from(name), version: String::from(version), title: None, instructions: None }
+        ServerInfo {
+            name: String::from(name),
+            version: String::from(version),
+            title: None,
+            instructions: None,
+            capabilities: None,
+        }
     }
 }
 
@@ -82,10 +96,10 @@ impl Annotations {
 
     fn to_json(self) -> Json {
         let mut hints = Object::new();
-        put_hint(&mut hints, "readOnlyHint", self.read_only);
         put_hint(&mut hints, "destructiveHint", self.destructive);
         put_hint(&mut hints, "idempotentHint", self.idempotent);
         put_hint(&mut hints, "openWorldHint", self.open_world);
+        put_hint(&mut hints, "readOnlyHint", self.read_only);
         hints.build()
     }
 }
@@ -135,6 +149,9 @@ pub struct Tool {
     title: Option<String>,
     description: String,
     input_schema: Json,
+    /// `outputSchema`, shown in `tools/list`. It is not checked against the subset, and
+    /// results are not checked against it.
+    output_schema: Option<Json>,
     annotations: Annotations,
 }
 
@@ -168,6 +185,7 @@ impl Tool {
             title: None,
             description: String::from(description),
             input_schema,
+            output_schema: None,
             annotations: Annotations::none(),
         })
     }
@@ -181,13 +199,19 @@ impl Tool {
     }
 
     pub fn with_title(self, title: &str) -> Tool {
-        let Tool { name, title: _, description, input_schema, annotations } = self;
-        Tool { name, title: Some(String::from(title)), description, input_schema, annotations }
+        let Tool { name, title: _, description, input_schema, output_schema, annotations } = self;
+        Tool { name, title: Some(String::from(title)), description, input_schema, output_schema, annotations }
     }
 
     pub fn with_annotations(self, annotations: Annotations) -> Tool {
-        let Tool { name, title, description, input_schema, annotations: _ } = self;
-        Tool { name, title, description, input_schema, annotations }
+        let Tool { name, title, description, input_schema, output_schema, annotations: _ } = self;
+        Tool { name, title, description, input_schema, output_schema, annotations }
+    }
+
+    /// The same tool with an `outputSchema` for `tools/list`.
+    pub fn with_output_schema(self, schema: Json) -> Tool {
+        let Tool { name, title, description, input_schema, output_schema: _, annotations } = self;
+        Tool { name, title, description, input_schema, output_schema: Some(schema), annotations }
     }
 
     pub fn name(&self) -> &str {
@@ -198,18 +222,22 @@ impl Tool {
         &self.input_schema
     }
 
-    /// The tool as `tools/list` shows it.
+    /// The tool as `tools/list` shows it, members in alphabetical order.
     pub fn to_json(&self) -> Json {
         let mut tool = Object::new();
-        tool.put_text("name", self.name.as_str());
-        match &self.title {
-            Some(title) => tool.put_text("title", title.as_str()),
-            None => {}
+        if !self.annotations.is_empty() {
+            tool.put("annotations", self.annotations.to_json());
         }
         tool.put_text("description", self.description.as_str());
         tool.put("inputSchema", self.input_schema.clone());
-        if !self.annotations.is_empty() {
-            tool.put("annotations", self.annotations.to_json());
+        tool.put_text("name", self.name.as_str());
+        match &self.output_schema {
+            Some(schema) => tool.put("outputSchema", schema.clone()),
+            None => {}
+        }
+        match &self.title {
+            Some(title) => tool.put_text("title", title.as_str()),
+            None => {}
         }
         tool.build()
     }
@@ -230,17 +258,60 @@ pub enum ArgumentErrors {
     AsInvalidParams,
 }
 
+/// Who checks a `tools/call` before the shell runs it.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum Validation {
+    /// The core: the name must be a registered tool (else -32602) and the arguments must
+    /// meet its input schema (see [`ArgumentErrors`]). The default.
+    Schema,
+    /// The host. Every `tools/call` with a string `name` and object (or absent, or null)
+    /// `arguments` becomes a [`Step::Call`], whether or not the name is registered, and the
+    /// arguments are not checked. For a host that must reproduce another validator, such
+    /// as Pydantic's, message for message. The shell then owns both checks.
+    Host,
+}
+
 /// The server: who it is, and its tools. It holds no per-client state; see [`Session`].
 #[derive(Drop)]
 pub struct Server {
     info: ServerInfo,
     tools: Vec<Tool>,
     argument_errors: ArgumentErrors,
+    validation: Validation,
+    /// Methods answered with a fixed empty list: (method, member).
+    listed: Vec<(String, String)>,
 }
 
 impl Server {
     pub fn new(info: ServerInfo) -> Server {
-        Server { info, tools: Vec::new(), argument_errors: ArgumentErrors::AsToolResult }
+        Server {
+            info,
+            tools: Vec::new(),
+            argument_errors: ArgumentErrors::AsToolResult,
+            validation: Validation::Schema,
+            listed: Vec::new(),
+        }
+    }
+
+    pub fn set_validation(&mut self, choice: Validation) {
+        self.validation = choice;
+    }
+
+    /// Answers `method` with `{member: []}`, for a host that advertises a capability
+    /// (prompts, resources) it has nothing in. The method is gated like `tools/list`.
+    /// Methods this crate implements itself are not overridden.
+    pub fn add_empty_list(&mut self, method: &str, member: &str) {
+        self.listed.push((String::from(method), String::from(member)));
+    }
+
+    /// The member name of the empty listing registered for `method`.
+    fn listing(&self, method: &str) -> Option<&str> {
+        'entry: for (name, member) in &self.listed {
+            if name.as_str() == method {
+                return Some(member.as_str());
+            }
+        }
+        None
     }
 
     /// Adds a tool, unless one of the same name is there.
@@ -281,6 +352,12 @@ pub struct Session {
 impl Session {
     pub fn new() -> Session {
         Session { phase: Phase::New, version: None }
+    }
+
+    /// A session for one request to a stateless server: no lifecycle is enforced, and
+    /// `initialize` may come any number of times. See [`crate::lifecycle`].
+    pub fn stateless() -> Session {
+        Session { phase: Phase::Stateless, version: None }
     }
 
     pub fn phase(&self) -> Phase {
@@ -362,14 +439,26 @@ fn notice(session: &mut Session, notification: &Notification) {
     }
 }
 
+/// What `name` is, counting the host's empty listings.
+fn method_on(server: &Server, name: &str) -> Method {
+    match method_of(name) {
+        Method::Other => match server.listing(name) {
+            Some(_) => Method::Listed,
+            None => Method::Other,
+        },
+        known => known,
+    }
+}
+
 fn answer(server: &Server, session: &mut Session, request: Request, in_batch: bool) -> Step {
-    let method = method_of(request.method.as_str());
+    let method = method_on(server, request.method.as_str());
     match gate(session.phase, method) {
-        Gate::NotFound => {
-            let mut message = String::from("Method not found: ");
-            message.push_str(request.method.as_str());
-            Step::Reply(failure(Some(&request.id), ErrorCode::MethodNotFound, message.as_str(), None))
-        }
+        Gate::NotFound => Step::Reply(failure(
+            Some(&request.id),
+            ErrorCode::MethodNotFound,
+            "Method not found",
+            Some(text(request.method.as_str())),
+        )),
         Gate::NotInitialized => Step::Reply(failure(
             Some(&request.id),
             ErrorCode::InvalidRequest,
@@ -398,7 +487,13 @@ fn answer(server: &Server, session: &mut Session, request: Request, in_batch: bo
             Method::Ping => Step::Reply(success(&request.id, empty_object())),
             Method::ToolsList => Step::Reply(list_tools(server, &request)),
             Method::ToolsCall => call_tool(server, request),
-            Method::Other => Step::Reply(failure(Some(&request.id), ErrorCode::MethodNotFound, "Method not found", None)),
+            Method::Listed => Step::Reply(empty_listing(server, &request)),
+            Method::Other => Step::Reply(failure(
+                Some(&request.id),
+                ErrorCode::MethodNotFound,
+                "Method not found",
+                Some(text(request.method.as_str())),
+            )),
         },
     }
 }
@@ -416,13 +511,21 @@ fn initialize(server: &Server, session: &mut Session, request: &Request) -> Json
         None => return invalid_params(&request.id, "Invalid params: initialize needs params"),
     };
     let version = negotiate(requested.as_str());
-    session.phase = Phase::Initialized;
+    if session.phase != Phase::Stateless {
+        session.phase = Phase::Initialized;
+    }
     session.version = Some(version);
 
-    let mut tools = Object::new();
-    tools.put("listChanged", Json::Bool(false));
-    let mut capabilities = Object::new();
-    capabilities.put("tools", tools.build());
+    let capabilities = match &server.info.capabilities {
+        Some(given) => given.clone(),
+        None => {
+            let mut tools = Object::new();
+            tools.put("listChanged", Json::Bool(false));
+            let mut capabilities = Object::new();
+            capabilities.put("tools", tools.build());
+            capabilities.build()
+        }
+    };
 
     let mut about = Object::new();
     about.put_text("name", server.info.name.as_str());
@@ -433,11 +536,21 @@ fn initialize(server: &Server, session: &mut Session, request: &Request) -> Json
     about.put_text("version", server.info.version.as_str());
 
     let mut result = Object::new();
-    result.put_text("protocolVersion", version);
-    result.put("capabilities", capabilities.build());
-    result.put("serverInfo", about.build());
+    result.put("capabilities", capabilities);
     match &server.info.instructions {
         Some(instructions) => result.put_text("instructions", instructions.as_str()),
+        None => {}
+    }
+    result.put_text("protocolVersion", version);
+    result.put("serverInfo", about.build());
+    success(&request.id, result.build())
+}
+
+/// `{member: []}` for a method registered with [`Server::add_empty_list`].
+fn empty_listing(server: &Server, request: &Request) -> Json {
+    let mut result = Object::new();
+    match server.listing(request.method.as_str()) {
+        Some(member) => result.put(member, Json::Array(Vec::new())),
         None => {}
     }
     success(&request.id, result.build())
@@ -473,9 +586,13 @@ fn call_tool(server: &Server, request: Request) -> Step {
     };
     let arguments = match params.get("arguments") {
         None => empty_object(),
+        Some(Json::Null) => empty_object(),
         Some(Json::Object(members)) => Json::Object(crate::rpc::clone_members(members)),
         Some(_) => return Step::Reply(invalid_params(&id, "Invalid params: \"arguments\" must be an object")),
     };
+    if server.validation == Validation::Host {
+        return Step::Call(ToolCall { id, name, arguments });
+    }
     let Some(tool) = server.find(name.as_str()) else {
         let mut message = String::from("Unknown tool: ");
         message.push_str(name.as_str());
@@ -550,11 +667,11 @@ impl ToolResult {
         let ToolResult { content, structured, is_error } = self;
         let mut result = Object::new();
         result.put("content", Json::Array(content));
+        result.put("isError", Json::Bool(is_error));
         match structured {
             Some(value) => result.put("structuredContent", value),
             None => {}
         }
-        result.put("isError", Json::Bool(is_error));
         result.build()
     }
 }
@@ -562,8 +679,8 @@ impl ToolResult {
 /// `{"type":"text","text":BODY}`.
 pub fn text_block(body: &str) -> Json {
     let mut block = Object::new();
-    block.put_text("type", "text");
     block.put("text", text(body));
+    block.put_text("type", "text");
     block.build()
 }
 

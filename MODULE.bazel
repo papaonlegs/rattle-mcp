@@ -2,7 +2,7 @@
 
 module(
     name = "rattle_mcp",
-    version = "0.1.0",
+    version = "0.2.0",
 )
 
 # Rattle ships no prebuilt toolchain and is in no registry, so a local checkout is the

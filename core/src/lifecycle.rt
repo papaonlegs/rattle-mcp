@@ -4,6 +4,11 @@
 //! `initialize` is refused. An unknown method is "not found" in every phase: that comes
 //! first, so a client that probes a method this server lacks (the Python SDK probes
 //! `server/discover`) gets -32601 and falls back to `initialize`.
+//!
+//! A stateless server (the Python SDK's `stateless_http=True`) keeps no session between
+//! HTTP requests, so it cannot know whether this client ever sent `initialize`. Its
+//! sessions start in [`Phase::Stateless`], where every known method goes through,
+//! `initialize` included, as often as it is sent.
 
 /// Where a session is.
 #[derive(Clone, Copy, Drop, PartialEq)]
@@ -14,6 +19,8 @@ pub enum Phase {
     Initialized,
     /// `notifications/initialized` seen.
     Ready,
+    /// A stateless server: no lifecycle is kept, so every known method may run.
+    Stateless,
 }
 
 /// The methods this server knows.
@@ -23,6 +30,8 @@ pub enum Method {
     Ping,
     ToolsList,
     ToolsCall,
+    /// A method the host registered with a fixed, empty listing (`prompts/list`, say).
+    Listed,
     Other,
 }
 
@@ -59,8 +68,14 @@ pub fn gate(phase: Phase, method: Method) -> Gate
     }
     ensures once {
         phase ≢ types.lifecycle-Phase.New
+        → phase ≢ types.lifecycle-Phase.Stateless
         → method ≡ types.lifecycle-Method.Initialize
         → result ≡ types.lifecycle-Gate.AlreadyInitialized
+    }
+    ensures stateless {
+        phase ≡ types.lifecycle-Phase.Stateless
+        → method ≢ types.lifecycle-Method.Other
+        → result ≡ types.lifecycle-Gate.Proceed
     }
     ensures open {
         phase ≢ types.lifecycle-Phase.New → method ≢ types.lifecycle-Method.Initialize → method ≢ types.lifecycle-Method.Other
@@ -72,6 +87,7 @@ pub fn gate(phase: Phase, method: Method) -> Gate
         Method::Ping => Gate::Proceed,
         Method::Initialize => match phase {
             Phase::New => Gate::Proceed,
+            Phase::Stateless => Gate::Proceed,
             _ => Gate::AlreadyInitialized,
         },
         _ => match phase {
