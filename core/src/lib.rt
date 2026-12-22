@@ -26,5 +26,5 @@ pub use rpc::{ErrorCode, Id};
 pub use schema::{MAX_SCHEMA_DEPTH, SchemaProblem, Violation};
 pub use server::{
     Annotations, ArgumentErrors, CallOutcome, Incoming, LATEST_PROTOCOL_VERSION, PROTOCOL_VERSIONS, RegisterError,
-    Server, ServerInfo, Session, Step, Tool, ToolCall, ToolResult, complete, finish, receive,
+    Server, ServerInfo, Session, Step, Tool, ToolCall, ToolResult, Validation, complete, finish, receive,
 };

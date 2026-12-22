@@ -6,9 +6,9 @@
 //! the response. Sessions are the host's: it keeps a [`Session`] per `Mcp-Session-Id`
 //! (or one per request, for a stateless server) and passes it in.
 //!
-//! What this answers, after the 2025-11-25 transport section: POST only (GET and
-//! DELETE get 405, as this server opens no SSE stream and leaves session ends to the
-//! host); `Content-Type` must be `application/json` (else 415); `Accept` must allow
+//! What this answers, after the 2025-11-25 transport section: POST only (any other
+//! method, GET and DELETE included, gets 405 with `Allow: POST` and a -32600 body, as
+//! this server opens no SSE stream and leaves session ends to the host); `Content-Type` must be `application/json` (else 415); `Accept` must allow
 //! `application/json` (else 406); an `MCP-Protocol-Version` header must name a version
 //! this server speaks (else 400). A body with requests gets 200 and
 //! `application/json`; a body of only notifications or responses gets 202 and no body;
@@ -120,7 +120,7 @@ pub fn http_start(
     body: &[u8],
 ) -> HttpStart {
     if method != "POST" {
-        let mut response = plain(405);
+        let mut response = with_error(405, ErrorCode::InvalidRequest, "Method Not Allowed");
         response.allow = Some("POST");
         return HttpStart::Respond(response);
     }
@@ -129,10 +129,14 @@ pub fn http_start(
         None => false,
     };
     if !typed {
-        return HttpStart::Respond(with_error(415, ErrorCode::InvalidRequest, "Content-Type must be application/json"));
+        return HttpStart::Respond(with_error(
+            415,
+            ErrorCode::InvalidRequest,
+            "Unsupported Media Type: Content-Type must be application/json",
+        ));
     }
     if !accepts_json(accept) {
-        return HttpStart::Respond(with_error(406, ErrorCode::InvalidRequest, "Accept must allow application/json"));
+        return HttpStart::Respond(with_error(406, ErrorCode::InvalidRequest, "Not Acceptable: Client must accept application/json"));
     }
     if let Some(version) = protocol_version {
         if !is_supported(version) {

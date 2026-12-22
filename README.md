@@ -5,7 +5,7 @@ The [Model Context Protocol](https://modelcontextprotocol.io), server side, in p
 handshake, tools with JSON Schema validation, a stdio transport, and the rules of the
 Streamable HTTP transport behind a hook that any HTTP server can call.
 
-> **Status: experimental, v0.1.0.** The core is proved total. Its behaviour is tested,
+> **Status: experimental, v0.2.0.** The core is proved total. Its behaviour is tested,
 > but apart from the lifecycle table (below) it is not proved correct. It has had no
 > outside review.
 
@@ -17,14 +17,14 @@ Rattle community registry. This crate has no JSON parser of its own.
 | Crate | Mode | What the build guarantees |
 |---|---|---|
 | `//core:mcp_core` | plain Rattle, `#![total]` | Every function returns, for every input, without panicking. Rattle checks every overflow, index, slice, cast (`as u8`, `as u64`) and shift as a proof obligation, and all of them are discharged. All recursion terminates, against measures in `core/proofs/Invariants.antt`. The crate does no IO. |
-| `lifecycle::gate` | functional contract | Four `ensures` clauses on the decision table: an unknown method is always "not found"; before `initialize`, only `initialize` and `ping` can go through; after it, `initialize` is refused; every other known method goes through. |
+| `lifecycle::gate` | functional contract | Five `ensures` clauses on the decision table: an unknown method is always "not found"; before `initialize`, only `initialize` and `ping` can go through; after it, `initialize` is refused; every other known method goes through; in a stateless session every known method goes through. |
 | `//io:mcp_io` | plain Rattle, not total | It is memory-safe, and its overflow and bounds obligations are discharged. Nothing promises it terminates: `serve_stdio` loops until its input ends, and your tools may do anything (`#[unconfined]`). |
 | `//examples/demo` | plain Rattle binary | The same as `mcp_io`. |
 | `//tests/selftest` | `#![dialect(Rust)]` | A test harness, not part of the library. |
 
 What this does **not** prove:
 
-- That `receive` answers each request as MCP says. That is tested (90 checks, below), not
+- That `receive` answers each request as MCP says. That is tested (109 checks, below), not
   proved. The proofs establish totality and the gate's table. `server::answer` calls
   `gate`, but no contract states that it obeys it.
 - That the schema validator implements JSON Schema. It implements the subset listed
@@ -36,8 +36,32 @@ What this does **not** prove:
   128, and a deeper message is a parse error (-32700).
 
 The gate contract was checked against mutation. Letting `tools/list` through before
-`initialize`, or letting an unknown method proceed, each makes the build fail with
-"`lifecycle-gate` has goals that its tactic doesn't prove".
+`initialize`, letting an unknown method proceed, or refusing `tools/call` in a stateless
+session each makes the build fail with "`lifecycle-gate` has goals that its tactic
+doesn't prove".
+
+## Changes in 0.2.0
+
+For a host that has to stand in for a Python SDK server (written for the Council's port
+off `mcp==2.3.0`, and general):
+
+- **Stateless sessions.** `Session::stateless()` is the Python SDK's
+  `stateless_http=True`: no lifecycle, every known method (`initialize` included, any
+  number of times) goes through. The gate's fifth clause states it.
+- **Host validation.** `server.set_validation(Validation::Host)` hands every
+  well-formed `tools/call` to the shell unchecked, registered name or not, for a host
+  that must reproduce another validator (Pydantic's, say) message for message.
+- **`outputSchema`.** `tool.with_output_schema(schema)` lists it in `tools/list`.
+- **Capabilities and empty listings.** `ServerInfo.capabilities` replaces the default
+  `{"tools":{"listChanged":false}}`; `server.add_empty_list("prompts/list", "prompts")`
+  answers a method with an empty list (gated like `tools/list`).
+- **The Python SDK's wire shapes.** MCP's own objects (a tool, its annotations, a content
+  block, a call result, the `initialize` result) are written with their members in
+  alphabetical order, as the Python SDK writes them, so outputs compare byte for byte.
+  Host-supplied JSON (schemas, structured content) keeps its order. "Method not found"
+  is `{"code":-32601,"message":"Method not found","data":METHOD}`. `"arguments": null`
+  reads as `{}`. A non-POST request gets a -32600 body with its 405, and the 415 and 406
+  bodies use the SDK's wording.
 
 ## Protocol
 
@@ -54,20 +78,22 @@ The gate contract was checked against mutation. Letting `tools/list` through bef
 - **Lifecycle:** before a successful `initialize`, only `ping` is allowed; other known
   methods get -32600 "not initialized". A second `initialize` gets -32600. Once
   `initialize` has been answered, tools work, even before `notifications/initialized`
-  (which the client SHOULD send, and the Python client does).
+  (which the client SHOULD send, and the Python client does). A stateless session
+  (`Session::stateless()`) skips all of this.
 - **JSON-RPC 2.0:**
   - Not JSON → -32700, with id `null`.
   - Invalid message → -32600. That covers a non-object message, `jsonrpc` other than
     `"2.0"`, a non-string `method`, `params` that is neither an object nor an array, and
     an `id` that is `null` or neither a string nor a number.
-  - Unknown method → -32601.
+  - Unknown method → -32601, with the method name as `data`.
   - Bad parameters → -32602.
   - Tool failure → -32603.
   - Batches are answered element by element, in order. An empty batch gets one -32600. A
     batch of only notifications gets nothing back. `initialize` inside a batch is refused.
   - Responses from the client are ignored, since this server sends no requests.
 - **Tool errors:**
-  - Unknown tool, missing `name`, or non-object `arguments` → -32602 (protocol errors).
+  - Unknown tool, missing `name`, or `arguments` that is neither an object nor `null` →
+    -32602 (protocol errors). Under `Validation::Host` an unknown tool goes to the shell.
   - Arguments that fail the schema → a tool result with `isError: true`, as the
     2025-11-25 spec asks, so that the model can correct itself.
     `server.set_argument_errors(ArgumentErrors::AsInvalidParams)` turns those into -32602,
@@ -110,10 +136,13 @@ ServerInfo::new(name, version)                      // .title, .instructions are
 Server::new(info) -> Server
 server.add_tool(tool) -> Result<(), RegisterError>  // duplicate names refused
 server.set_argument_errors(ArgumentErrors::AsToolResult | AsInvalidParams)
+server.set_validation(Validation::Schema | Validation::Host)   // Host: the shell checks
+server.add_empty_list(method, member)               // e.g. ("prompts/list", "prompts")
 Tool::new(name, description, schema: Json) -> Result<Tool, RegisterError>
 Tool::from_schema_text(name, description, schema: &str) -> Result<Tool, RegisterError>
 tool.with_title(&str) / tool.with_annotations(Annotations { read_only, destructive, idempotent, open_world })
-Session::new() / session.phase() / session.protocol_version()
+tool.with_output_schema(Json)
+Session::new() / Session::stateless() / session.phase() / session.protocol_version()
 
 receive(&Server, &mut Session, message: &[u8]) -> Incoming   // { steps: Vec<Step>, batch }
 Step::Reply(Json) | Step::Call(ToolCall { id, name, arguments })   // arguments already validated
@@ -149,13 +178,14 @@ server hands over the method, three headers and the body, and sends back the
 | POST with requests | 200, `application/json` |
 | POST with only notifications or responses | 202, no body |
 | Body that is not JSON | 400 with the -32700 error |
-| GET or DELETE | 405 with `Allow: POST` (no SSE stream is offered) |
+| GET, DELETE or any other method | 405 with `Allow: POST` and a -32600 body (no SSE stream is offered) |
 | `Content-Type` that is not `application/json` | 415 |
 | `Accept` that rules out JSON | 406 |
 | `MCP-Protocol-Version` the server doesn't speak | 400 |
 
-Sessions are the host's. Keep a `Session` per `Mcp-Session-Id`, or use a fresh one per
-request for a stateless server. Pass whatever the tools should see, such as an
+Sessions are the host's. Keep a `Session` per `Mcp-Session-Id` (this crate neither
+issues nor checks the header), or use `Session::stateless()` per request for a stateless
+server, as the Python SDK's `stateless_http=True` does. Pass whatever the tools should see, such as an
 authenticated caller's identity, in a `CallContext`.
 
 ### Example
@@ -181,7 +211,7 @@ common --override_module=rattle=/path/to/rattle/rattle
 
 ```sh
 bazel build //...                       # builds and verifies every crate
-./bazel-bin/tests/selftest/selftest     # 90 checks, non-zero exit on any failure
+./bazel-bin/tests/selftest/selftest     # 109 checks, non-zero exit on any failure
 python -m venv .venv && .venv/bin/pip install mcp==2.3.0
 .venv/bin/python interop/client.py bazel-bin/examples/demo/demo interop/transcript.txt
 ```
@@ -209,6 +239,8 @@ made valid, has to be accepted, so a server that refused everything would fail. 
 - registration refusals
 - stdio line framing (split reads, CRLF, an over-long line)
 - every HTTP status above
+- 0.2.0: stateless sessions (with a stateful control), host validation, empty listings,
+  the member order of `initialize`, `tools/list` and call results, byte for byte
 
 `interop/` drives the demo with the official Python SDK, `mcp==2.3.0`. `interop/tee.py`
 records the raw JSON-RPC lines in `interop/transcript.txt`.

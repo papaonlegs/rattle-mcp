@@ -10,7 +10,8 @@ use std::vec::Vec;
 
 use mcp_core::http::{HttpStart, http_start};
 use mcp_core::{
-    ArgumentErrors, CallOutcome, Json, Line, LineBuffer, Server, ServerInfo, Session, Tool, ToolResult, read,
+    Annotations, ArgumentErrors, CallOutcome, Json, Line, LineBuffer, Server, ServerInfo, Session, Tool, ToolResult,
+    Validation, read,
 };
 use mcp_io::{CallContext, Tools, handle_http, handle_message};
 
@@ -471,6 +472,90 @@ fn main() -> io::Result<ExitCode> {
             HttpStart::Respond(_) => false,
         };
         c.check(refused, "a request on an uninitialized session still gets its JSON-RPC refusal (200, -32600)");
+    }
+
+    c.section("Stateless sessions, host validation, listings, wire order (0.2.0)");
+    {
+        let mut stateless = Session::stateless();
+        let r = send(&s, &mut stateless, r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#);
+        c.check(has_result(&r), "stateless: tools/list without initialize goes through");
+        let r = send(&s, &mut stateless, &call("echo", r#"{"text":"hi"}"#));
+        c.check(result_text(&r) == "hi", "stateless: tools/call without initialize goes through");
+        let r = send(&s, &mut stateless, INIT);
+        c.check(has_result(&r), "stateless: initialize goes through");
+        let r = send(&s, &mut stateless, INIT);
+        c.check(has_result(&r), "stateless: a second initialize goes through too");
+        let r = send(&s, &mut stateless, r#"{"jsonrpc":"2.0","id":2,"method":"tools/frobnicate"}"#);
+        c.check(error_code(&r) == "-32601", "stateless: an unknown method is still -32601");
+        let mut fresh = Session::new();
+        let r = send(&s, &mut fresh, r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#);
+        c.check(error_code(&r) == "-32600", "control: a stateful session still refuses tools/list before initialize");
+
+        let r = send(&s, &mut stateless, r#"{"jsonrpc":"2.0","id":7,"method":"nope/nope"}"#);
+        c.check(r.as_deref() == Some(r#"{"jsonrpc":"2.0","id":7,"error":{"code":-32601,"message":"Method not found","data":"nope/nope"}}"#), "method not found: the Python SDK's message, with the method as data");
+
+        let mut info = ServerInfo::new("wire", "9");
+        info.title = Some(String::from("Wire"));
+        info.instructions = Some(String::from("I."));
+        info.capabilities = read(br#"{"prompts":{"listChanged":false},"tools":{"listChanged":false}}"#);
+        let mut w = Server::new(info);
+        w.add_empty_list("prompts/list", "prompts");
+        let tool = Tool::from_schema_text("t", "T.", r#"{"properties":{"n":{"type":"integer"}},"required":["n"],"type":"object"}"#).ok().unwrap()
+            .with_output_schema(read(br#"{"properties":{"result":{"type":"string"}},"type":"object"}"#).unwrap())
+            .with_annotations(Annotations { read_only: Some(true), destructive: Some(false), idempotent: Some(true), open_world: Some(false) });
+        w.add_tool(tool).ok().unwrap();
+        let mut ws = Session::stateless();
+        let r = send(&w, &mut ws, INIT);
+        c.check(r.as_deref() == Some(r#"{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"prompts":{"listChanged":false},"tools":{"listChanged":false}},"instructions":"I.","protocolVersion":"2025-11-25","serverInfo":{"name":"wire","title":"Wire","version":"9"}}}"#), "initialize: members in alphabetical order, the host's capabilities");
+        let r = send(&w, &mut ws, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#);
+        c.check(r.as_deref() == Some(r#"{"jsonrpc":"2.0","id":2,"result":{"tools":[{"annotations":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true},"description":"T.","inputSchema":{"properties":{"n":{"type":"integer"}},"required":["n"],"type":"object"},"name":"t","outputSchema":{"properties":{"result":{"type":"string"}},"type":"object"}}]}}"#), "tools/list: members in alphabetical order, schemas as given, outputSchema shown");
+        let r = send(&w, &mut ws, r#"{"jsonrpc":"2.0","id":3,"method":"prompts/list"}"#);
+        c.check(r.as_deref() == Some(r#"{"jsonrpc":"2.0","id":3,"result":{"prompts":[]}}"#), "an empty listing the host registered");
+        let r = send(&w, &mut ws, r#"{"jsonrpc":"2.0","id":4,"method":"resources/list"}"#);
+        c.check(error_code(&r) == "-32601", "control: a listing nobody registered is -32601");
+        let mut wn = Session::new();
+        let r = send(&w, &mut wn, r#"{"jsonrpc":"2.0","id":5,"method":"prompts/list"}"#);
+        c.check(error_code(&r) == "-32600", "a registered listing is gated like tools/list before initialize");
+        let done = ToolResult { content: vec![mcp_core::server::text_block("x")], structured: read(br#"{"result":"x"}"#), is_error: false };
+        let body = mcp_core::write(&done.to_json());
+        c.check(body.as_slice() == br#"{"content":[{"text":"x","type":"text"}],"isError":false,"structuredContent":{"result":"x"}}"#.as_slice(), "a call result: members in alphabetical order");
+
+        let mut h = Server::new(ServerInfo::new("host", "1"));
+        h.add_tool(Tool::from_schema_text("n", "N.", r#"{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]}"#).ok().unwrap()).ok().unwrap();
+        let mut hs = Session::stateless();
+        let r = send(&s, &mut hs, &call("add", r#"{"a":"x","b":2}"#));
+        c.check(contains(r.as_deref().unwrap_or(""), "Input validation error"), "control: schema validation refuses a wrong type");
+        h.set_validation(Validation::Host);
+        let start = http_start(&h, &mut hs, "POST", Some("application/json"), None, None, call("n", r#"{"n":"x"}"#).as_bytes());
+        let passed = match start {
+            HttpStart::Process(incoming) => match incoming.steps.first() {
+                Some(mcp_core::Step::Call(tc)) => tc.name.as_str() == "n" && matches!(tc.arguments.get("n"), Some(Json::String(_))),
+                _ => false,
+            },
+            HttpStart::Respond(_) => false,
+        };
+        c.check(passed, "host validation: arguments that fail the schema reach the shell unchecked");
+        let start = http_start(&h, &mut hs, "POST", Some("application/json"), None, None, call("missing", "{}").as_bytes());
+        let passed = match start {
+            HttpStart::Process(incoming) => matches!(incoming.steps.first(), Some(mcp_core::Step::Call(tc)) if tc.name.as_str() == "missing"),
+            HttpStart::Respond(_) => false,
+        };
+        c.check(passed, "host validation: an unregistered name reaches the shell");
+        let start = http_start(&h, &mut hs, "POST", Some("application/json"), None, None, br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"n","arguments":3}}"#);
+        let refused = match start {
+            HttpStart::Process(incoming) => matches!(incoming.steps.first(), Some(mcp_core::Step::Reply(_))),
+            HttpStart::Respond(_) => false,
+        };
+        c.check(refused, "host validation: non-object arguments are still -32602");
+        let r = send(&s, &mut hs, r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"whoami","arguments":null}}"#);
+        c.check(has_result(&r), "arguments null is read as {}");
+
+        let r = mcp_core::http::http_start(&s, &mut Session::stateless(), "DELETE", None, None, None, b"");
+        let ok = match r {
+            HttpStart::Respond(resp) => resp.status == 405 && resp.allow == Some("POST") && resp.body.as_slice() == br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Method Not Allowed"}}"#.as_slice(),
+            HttpStart::Process(_) => false,
+        };
+        c.check(ok, "DELETE -> 405 Allow: POST with a -32600 body");
     }
 
     c.put("\n");
