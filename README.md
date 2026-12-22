@@ -5,7 +5,7 @@ The [Model Context Protocol](https://modelcontextprotocol.io), server side, in p
 handshake, tools with JSON Schema validation, a stdio transport, and the rules of the
 Streamable HTTP transport behind a hook that any HTTP server can call.
 
-> **Status: experimental, v0.2.0.** The core is proved total. Its behaviour is tested,
+> **Status: experimental, v0.2.1.** The core is proved total. Its behaviour is tested,
 > but apart from the lifecycle table (below) it is not proved correct. It has had no
 > outside review.
 
@@ -20,7 +20,7 @@ Rattle community registry. This crate has no JSON parser of its own.
 | `lifecycle::gate` | functional contract | Five `ensures` clauses on the decision table: an unknown method is always "not found"; before `initialize`, only `initialize` and `ping` can go through; after it, `initialize` is refused; every other known method goes through; in a stateless session every known method goes through. |
 | `//io:mcp_io` | plain Rattle, not total | It is memory-safe, and its overflow and bounds obligations are discharged. Nothing promises it terminates: `serve_stdio` loops until its input ends, and your tools may do anything (`#[unconfined]`). |
 | `//examples/demo` | plain Rattle binary | The same as `mcp_io`. |
-| `//tests/selftest` | `#![dialect(Rust)]` | A test harness, not part of the library. |
+| `//tests/selftest` | plain Rattle binary | A test harness, not part of the library. Since 0.2.1 it is plain Rattle, not `#![dialect(Rust)]`. The request builders, reply readers, server set-up and line-framing checks are `#[total]`. The sections that drive a server go through `mcp_io`'s `#[unconfined]` entry points, so they are `#[unconfined] #[partial]`. |
 
 What this does **not** prove:
 
@@ -241,6 +241,10 @@ made valid, has to be accepted, so a server that refused everything would fail. 
 - every HTTP status above
 - 0.2.0: stateless sessions (with a stateful control), host validation, empty listings,
   the member order of `initialize`, `tools/list` and call results, byte for byte
+
+Planted bugs the selftest catches (each exits 1, then reverted): `maxLength` counting
+bytes instead of code points fails `control: 200 of them (400 bytes) fit`, and answering
+a bad `Accept` with 400 instead of 406 fails `Accept: text/html -> 406`.
 
 `interop/` drives the demo with the official Python SDK, `mcp==2.3.0`. `interop/tee.py`
 records the raw JSON-RPC lines in `interop/transcript.txt`.
