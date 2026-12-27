@@ -216,7 +216,7 @@ python -m venv .venv && .venv/bin/pip install mcp==2.3.0
 .venv/bin/python interop/client.py bazel-bin/examples/demo/demo interop/transcript.txt
 ```
 
-`.bazelrc` adds the registries: `https://rattle-registry-261221.web.app` for coilson, and
+`.bazelrc` adds the registries: `https://rattle.onle.gs` for coilson, and
 the BCR for everything else.
 
 ## Tests
